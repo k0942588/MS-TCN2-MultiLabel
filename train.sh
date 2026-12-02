@@ -4,7 +4,7 @@ set -euo pipefail
 # ==========================================
 # MS-TCN2 MultiLabel training configuration
 # ==========================================
-GPU_ID=5
+GPU_ID=4
 DATASET="carom"
 SPLIT=1
 SPLIT_DIR="./data/carom/splits"
@@ -16,12 +16,16 @@ VAL_SET="val_aug"           # val / val_aug
 NUM_EPOCHS=500
 NUM_LAYERS_PG=11
 NUM_LAYERS_R=10
-NUM_R=3
+NUM_R=1
 NUM_F_MAPS=64
 LR=0.0003
-POS_WEIGHT=5
+POS_WEIGHT=1
 BATCH_SIZE=1
-REFINEMENT_INPUT="sigmoid"
+REFINEMENT_INPUT="group_softmax" # sigmoid / logits / group_softmax (36) / group_softmax_implicit (24)
+
+SMOOTHING_WEIGHT=0.15
+SMOOTHING_TAU=4.0
+LAMBDA_COUNT=0.0
 
 # Save train -> no_aug, train_aug -> train_aug so predict.sh can find them.
 if [[ "$TRAIN_SET" == "train_aug" ]]; then
@@ -35,6 +39,7 @@ if [[ "$LABEL_SET" == "vehicle" ]]; then
 else
   MODEL_DIR="./models/$DATASET/split_$SPLIT/$MODEL_GROUP"
 fi
+MODEL_DIR="$MODEL_DIR/count_experiment"
 
 # Run from repository root (same folder as main.py).
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -78,7 +83,11 @@ python main.py \
   --num_f_maps "$NUM_F_MAPS" \
   --lr "$LR" \
   --bce_pos_weight "$POS_WEIGHT" \
+  --smoothing_weight "$SMOOTHING_WEIGHT" \
+  --smoothing_tau "$SMOOTHING_TAU" \
+  --lambda_count "$LAMBDA_COUNT" \
   --bz "$BATCH_SIZE" \
   --refinement_input "$REFINEMENT_INPUT" \
   --save_best_only \
   --stage_diagnostics
+

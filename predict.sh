@@ -8,8 +8,8 @@ set -euo pipefail
 # PREDICT_MODEL="train_aug"                     -> every .model in that folder
 # PREDICT_MODEL="no_aug"                        -> every .model in that folder
 # PREDICT_MODEL="train_aug/best_R3_sigmoid_pw1_s0.15_tau4_lr0.0003_bz1.model"
-PREDICT_MODEL="train_aug"    # default follows TRAIN_SET="train" in train.sh
-PREDICT_SET="val"             # val / val_aug / test / test_aug
+PREDICT_MODEL="${PREDICT_MODEL:-/home/oort/MS-TCN2/models/carom/split_1/vehicle/train_aug/count_experiment}"    # default follows TRAIN_SET="train" in train.sh
+PREDICT_SET="val_aug"             # val / val_aug / test / test_aug
 LABEL_SET="vehicle"             # all=32 classes; vehicle=24 classes (0..23)
 
 GPU_ID=4
@@ -31,12 +31,12 @@ NUM_LAYERS_R=10
 NUM_F_MAPS=64
 FEATURES_DIM=2048
 
-# Checkpoint tag R3_sigmoid or R1_logits is detected automatically by main.py.
+# Standard checkpoint tags (including group_softmax36 and group_softmax_implicit) are auto-detected.
 # If the filename has no standard tag, these are used instead.
 DEFAULT_NUM_R=3
 DEFAULT_REFINEMENT_INPUT="sigmoid"
 
-STAGE_DIAGNOSTICS=false  # true / false
+STAGE_DIAGNOSTICS=true  # true / false
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"

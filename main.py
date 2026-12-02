@@ -38,7 +38,14 @@ parser.add_argument('--num_R', default='3', type=int)
 parser.add_argument('--bce_pos_weight', type=float, default=1, help='')
 parser.add_argument('--smoothing_weight', type=float, default=0.15)
 parser.add_argument('--smoothing_tau', type=float, default=4.0)
-parser.add_argument('--refinement_input', type=str, default='sigmoid')
+parser.add_argument(
+    '--lambda_count',
+    type=float,
+    default=0.0,
+    help='Weight of masked pairwise conditional count loss. '
+         'Set to 0 to disable.'
+)
+parser.add_argument('--refinement_input', choices=['sigmoid', 'logits', 'group_softmax', 'group_softmax_implicit'], default='sigmoid')
 parser.add_argument('--save_best_only', action='store_true')
 parser.add_argument('--save_every', type=int, default=1)
 parser.add_argument('--save_optimizer', action='store_true')
@@ -70,12 +77,16 @@ args = parser.parse_args()
 # Example: best_R1_logits_pw1_s0.15_tau4_lr0.0003_bz1.model
 if args.action == 'predict' and args.predict_model_path:
     checkpoint_name = os.path.basename(args.predict_model_path)
-    match = re.search(r'(?:^|_)R(\d+)_(sigmoid|logits|PGonly)(?:_|\.|$)', checkpoint_name)
+    match = re.search(r'(?:^|_)R(\d+)_(group_softmax_implicit|group_softmax36|group_softmax|sigmoid|logits|PGonly)(?:_|\.|$)', checkpoint_name)
     if match:
         args.num_R = int(match.group(1))
-        args.refinement_input = (
-            'sigmoid' if match.group(2) == 'PGonly' else match.group(2)
-        )
+        # The prior 24-channel release used the unsuffixed group_softmax tag.
+        # New explicit checkpoints have the unambiguous group_softmax36 tag.
+        args.refinement_input = {
+            'PGonly': 'sigmoid',
+            'group_softmax36': 'group_softmax',
+            'group_softmax': 'group_softmax_implicit',
+        }.get(match.group(2), match.group(2))
         print(f"Checkpoint architecture: num_R={args.num_R}, "
               f"refinement_input={args.refinement_input}")
     else:
@@ -152,7 +163,83 @@ if args.label_set == 'vehicle':
 
 num_classes = len(actions_dict)
 print(f"Label set: {args.label_set}, num_classes: {num_classes}")
-trainer = Trainer(args, num_layers_PG, num_layers_R, num_R, num_f_maps, features_dim, num_classes, args.dataset, args.split, device=device)
+
+# Masked pairwise conditional count loss
+count_pairs = None
+
+if args.refinement_input in ('group_softmax', 'group_softmax_implicit'):
+    if args.dataset != 'carom' or args.label_set != 'vehicle':
+        raise ValueError('group_softmax currently requires CAROM vehicle-only labels')
+    if args.lambda_count != 0.0 or args.bce_pos_weight != 1.0:
+        raise ValueError('group_softmax requires lambda_count=0 and bce_pos_weight=1')
+
+if args.lambda_count > 0 or args.refinement_input in ('group_softmax', 'group_softmax_implicit'):
+    if args.dataset != 'carom' or args.label_set != 'vehicle':
+        raise ValueError(
+            'Count loss / group softmax currently require CAROM vehicle-only labels.'
+        )
+
+    routes = [
+        '12', '13', '14',
+        '21', '23', '24',
+        '31', '32', '34',
+        '41', '42', '43'
+    ]
+
+    if num_classes != 24:
+        raise ValueError(
+            f'Count loss expects 24 classes, got {num_classes}'
+        )
+
+    single_indices = []
+    multi_indices = []
+
+    for route in routes:
+        single_label = route + 'v'
+        multi_label = route + 'v+'
+
+        if single_label not in actions_dict:
+            raise ValueError(f'Missing label: {single_label}')
+
+        if multi_label not in actions_dict:
+            raise ValueError(f'Missing label: {multi_label}')
+
+        single_idx = actions_dict[single_label]
+        multi_idx = actions_dict[multi_label]
+
+        single_indices.append(single_idx)
+        multi_indices.append(multi_idx)
+
+        print(
+            f'Count pair: '
+            f'{single_label} ({single_idx}) <-> '
+            f'{multi_label} ({multi_idx})'
+        )
+
+    all_indices = single_indices + multi_indices
+
+    if sorted(all_indices) != list(range(num_classes)):
+        raise ValueError(
+            'Invalid count pairs: indices must cover all 24 '
+            'vehicle classes exactly once.'
+        )
+
+    count_pairs = (single_indices, multi_indices)
+    
+trainer = Trainer(
+    args,
+    num_layers_PG,
+    num_layers_R,
+    num_R,
+    num_f_maps,
+    features_dim,
+    num_classes,
+    args.dataset,
+    args.split,
+    device=device,
+    lambda_count=args.lambda_count,
+    count_pairs=count_pairs,
+)
 if args.action == "train":
     batch_gen = BatchGenerator(num_classes, actions_dict, gt_path, features_path, sample_rate)
     batch_gen.read_data(vid_list_file)

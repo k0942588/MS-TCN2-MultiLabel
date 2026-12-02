@@ -19,6 +19,12 @@ Expected tensor shapes for multi-label training:
 The model outputs raw logits, not probabilities:
     predictions: [S, B, C, T]
 where S = 1 + num_R stages.
+Group modes keep the external 24-class GT, scores and mapping unchanged.
+- group_softmax: 36 internal channels in route order [BG, v, v+] x 12.
+- group_softmax_implicit: 24 internal channels, fixed background logit 0.
+Both use a shared refinement TCN. External logits exports are 24 marginal
+log-odds (not raw group logits), so sigmoid(exported_logits) == probabilities.
+Forward returns [S,B,36,T] only in the explicit group_softmax mode.
 """
 
 import sys
@@ -55,20 +61,72 @@ class MS_TCN2(nn.Module):
         dim: int,
         num_classes: int,
         refinement_input: str = "sigmoid",
+        group_pairs=None,
     ):
         super(MS_TCN2, self).__init__()
-        self.PG = Prediction_Generation(num_layers_PG, num_f_maps, dim, num_classes)
-        self.Rs = nn.ModuleList(
-            [
-                copy.deepcopy(
-                    Refinement(num_layers_R, num_f_maps, num_classes, num_classes)
-                )
-                for _ in range(num_R)
-            ]
-        )
-        if refinement_input not in {"sigmoid", "logits"}:
-            raise ValueError("refinement_input must be 'sigmoid' or 'logits'")
+        if refinement_input not in {"sigmoid", "logits", "group_softmax", "group_softmax_implicit"}:
+            raise ValueError("Invalid refinement_input")
         self.refinement_input = refinement_input
+        self.group_mode = refinement_input in {"group_softmax", "group_softmax_implicit"}
+        self.explicit_background = refinement_input == "group_softmax"
+        self.num_classes = num_classes  # External GT / evaluation dimension.
+        self.internal_channels = 36 if self.explicit_background else num_classes
+        if self.group_mode:
+            if group_pairs is None or num_classes != 24:
+                raise ValueError("group_softmax requires 12 CAROM vehicle pairs")
+            single, multi = group_pairs
+            order = [i for pair in zip(single, multi) for i in pair]
+            if (len(single) != 12 or len(multi) != 12
+                    or sorted(order) != list(range(num_classes))):
+                raise ValueError("Invalid group_softmax mapping")
+            # Non-persistent buffers: device-aware, no new checkpoint keys.
+            order = torch.tensor(order, dtype=torch.long)
+            self.register_buffer("group_order", order, persistent=False)
+            self.register_buffer("group_inverse", torch.argsort(order), persistent=False)
+
+        # Preserve exactly the original module construction and RNG order for
+        # sigmoid/logits. Only explicit group_softmax changes the channel count.
+        self.PG = Prediction_Generation(
+            num_layers_PG, num_f_maps, dim, self.internal_channels
+        )
+        self.Rs = nn.ModuleList([
+            copy.deepcopy(Refinement(
+                num_layers_R, num_f_maps, self.internal_channels, self.internal_channels
+            )) for _ in range(num_R)
+        ])
+
+    def _group_pairs(self, x):
+        # Accept [B,C,T] or [S,B,C,T], preserving the leading dimensions.
+        x = x.index_select(-2, self.group_order)
+        return x.reshape(*x.shape[:-2], 12, 2, x.shape[-1])
+
+    def _group_logits(self, x):
+        if self.explicit_background:
+            # Internal output is ordered by route, then [BG, v, v+].
+            return x.reshape(*x.shape[:-2], 12, 3, x.shape[-1])
+        pairs = self._group_pairs(x)
+        return torch.cat((torch.zeros_like(pairs[..., :1, :]), pairs), dim=-2)
+
+    def _foreground(self, grouped):
+        # grouped: [...,12,2,T] in route order -> original mapping order.
+        return grouped.flatten(-3, -2).index_select(-2, self.group_inverse)
+
+    def probabilities(self, logits):
+        """External probabilities, always in original mapping order."""
+        if not self.group_mode:
+            return torch.sigmoid(logits)
+        p = F.softmax(self._group_logits(logits), dim=-2)
+        return self._foreground(p[..., 1:, :])
+
+    def export_logits(self, logits):
+        if not self.group_mode:
+            return logits
+        # Stable marginal log odds without clipping probabilities. The original
+        # analysis file contract is sigmoid(exported_logits) == probabilities.
+        bg, v, multi = self._group_logits(logits.float()).unbind(dim=-2)
+        odds = torch.stack((v - torch.logaddexp(bg, multi),
+                            multi - torch.logaddexp(bg, v)), dim=-2)
+        return self._foreground(odds)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # out is raw logits: [B, C, T]
@@ -80,6 +138,13 @@ class MS_TCN2(nn.Module):
                 # Closest multi-label analogue of official R(softmax(out)).
                 # Each class is independent, so sigmoid replaces softmax.
                 refine_in = torch.sigmoid(out)
+            elif self.group_mode:
+                if self.explicit_background:
+                    # Concatenate all 12 groups including BG. Shared TCN;
+                    # no grouped convolutions or separate route networks.
+                    refine_in = F.softmax(self._group_logits(out), dim=-2).flatten(-3, -2)
+                else:
+                    refine_in = self.probabilities(out)
             else:
                 # Optional ablation: preserve logit confidence information.
                 refine_in = out
@@ -349,6 +414,15 @@ class Trainer:
             save_optimizer = kwargs.get("save_optimizer", False)
             stage_diagnostics = kwargs.get("stage_diagnostics", False)
 
+        self.group_softmax = refinement_input in {"group_softmax", "group_softmax_implicit"}
+        if self.group_softmax:
+            if dataset != "carom" or num_classes != 24:
+                raise ValueError("group_softmax requires CAROM vehicle-only labels")
+            if float(kwargs.get("lambda_count", 0.0)) != 0.0:
+                raise ValueError("Set lambda_count=0 for group_softmax baseline")
+            if float(bce_pos_weight) != 1.0 or pos_weight is not None:
+                raise ValueError("group_softmax uses unweighted CE; set bce_pos_weight=1")
+
         self.model = MS_TCN2(
             num_layers_PG,
             num_layers_R,
@@ -357,13 +431,56 @@ class Trainer:
             dim,
             num_classes,
             refinement_input=refinement_input,
+            group_pairs=kwargs.get("count_pairs") if self.group_softmax else None,
         )
         self.num_classes = num_classes
         self.mse = nn.MSELoss(reduction="none")
         self.smoothing_weight = smoothing_weight
         self.smoothing_tau = smoothing_tau
 
-        if num_R == 0:
+        # Masked pairwise conditional count loss
+        self.lambda_count = float(kwargs.get("lambda_count", 0.0))
+
+        if not np.isfinite(self.lambda_count) or self.lambda_count < 0:
+            raise ValueError("lambda_count must be finite and >= 0")
+
+        self.count_single_idx = None
+        self.count_multi_idx = None
+
+        if self.lambda_count > 0:
+            count_pairs = kwargs.get("count_pairs", None)
+
+            if count_pairs is None:
+                raise ValueError(
+                    "count_pairs must be provided when lambda_count > 0"
+                )
+
+            single_indices, multi_indices = count_pairs
+
+            if (
+                self.num_classes != 24
+                or len(single_indices) != 12
+                or len(multi_indices) != 12
+                or sorted(list(single_indices) + list(multi_indices))
+                != list(range(self.num_classes))
+            ):
+                raise ValueError("Invalid CAROM count pairs")
+
+            self.count_single_idx = torch.tensor(
+                single_indices,
+                dtype=torch.long
+            )
+
+            self.count_multi_idx = torch.tensor(
+                multi_indices,
+                dtype=torch.long
+            )
+
+        if refinement_input == "group_softmax":
+            # Distinguish explicit BG checkpoints from the previous release's
+            # R*_group_softmax files, which were the implicit 24-channel mode.
+            refinement_tag = "group_softmax36"
+        elif num_R == 0 and not self.group_softmax:
             refinement_tag = "PGonly"
         else:
             refinement_tag = refinement_input
@@ -377,6 +494,9 @@ class Trainer:
             f"_lr{float(learning_rate):g}"
             f"_bz{int(batch_size)}"
         )
+
+        if self.lambda_count > 0:
+            self.checkpoint_tag += f"_count{self.lambda_count:g}"
 
         # Checkpoint policy.
         # save_best_only=True: only save best.model based on validation mAP.
@@ -424,11 +544,31 @@ class Trainer:
         logger.info(f"num_R = {num_R}")
 
         logger.info(f"refinement_input = {refinement_input}")
+        if self.group_softmax:
+            logger.info("classification = 12 x 3-state CE; " + (
+                "explicit learned BG; 36 internal channels" if self.model.explicit_background
+                else "implicit BG logit=0; 24 internal channels"))
+            logger.info("evaluation = 24 foreground classes in original mapping order")
+            logger.info("group target policy = mask ambiguous (1,1) route-frame pairs in loss only")
+            logger.info("group smoothing = foreground log-softmax, valid adjacent pairs, truncated MSE")
+            logger.info("logits export = 24 marginal log-odds; raw group logits not exported")
 
         logger.info(f"bce_pos_weight = {bce_pos_weight}")
         logger.info(f"smoothing_weight = {smoothing_weight}")
         logger.info(f"smoothing_tau = {smoothing_tau}")
         logger.info(f"stage_diagnostics = {self.stage_diagnostics}")
+
+        logger.info(f"lambda_count = {self.lambda_count}")
+        logger.info("count_weighting = unweighted")
+        logger.info(f"checkpoint_tag = {self.checkpoint_tag}")
+
+        if self.lambda_count > 0:
+            logger.info(
+                f"count_single_idx = {self.count_single_idx.tolist()}"
+            )
+            logger.info(
+                f"count_multi_idx = {self.count_multi_idx.tolist()}"
+            )
 
 
     def _prepare_target_and_mask(
@@ -486,6 +626,33 @@ class Trainer:
 
         return target, mask_out
 
+    def _group_stage_loss(self, logits, target, mask):
+        """Mean CE over valid route-frame pairs + foreground smoothing.
+
+        00->background, 10->single, 01->multiple; 11 excluded from
+        classification and adjacent smoothing for that route only.
+        Evaluation still uses the original unmodified multi-hot GT.
+        """
+        y = self.model._group_pairs(target)
+        m = self.model._group_pairs(mask).bool().all(dim=-2)
+        single, multi = y.unbind(dim=-2)
+        valid = m & ~((single == 1) & (multi == 1))
+        # 11 has no categorical target; give it a safe index before masking.
+        state = (single.long() + 2 * multi.long()).masked_fill(~valid, 0)
+        logp = F.log_softmax(self.model._group_logits(logits), dim=-2)
+        nll = -logp.gather(-2, state.unsqueeze(-2)).squeeze(-2)
+        ce = (nll * valid).sum() / valid.sum().clamp_min(1)
+        if self.smoothing_weight <= 0 or logits.size(-1) <= 1:
+            return ce
+        # Keep the two foreground channels per route, as in original BCE
+        # baseline; no additional background smoothing objective.
+        fg_logp = logp[..., 1:, :]
+        mse = (fg_logp[..., 1:] - fg_logp[..., :-1].detach()).square()
+        mse = mse.clamp(max=self.smoothing_tau ** 2)
+        adjacent = (valid[..., 1:] & valid[..., :-1]).unsqueeze(-2)
+        smooth = (mse * adjacent).sum() / (2 * adjacent.sum()).clamp_min(1)
+        return ce + self.smoothing_weight * smooth
+
     def _bce_loss(self, logits: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         # logits/target/mask are [B, C, T].
         # self.pos_weight is conceptually either:
@@ -521,12 +688,141 @@ class Trainer:
 
         smooth_mask = mask[:, :, 1:]
         return (mse * smooth_mask).sum() / smooth_mask.sum().clamp_min(1.0)
+    
 
-    def _stage_loss(self, logits: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        loss = self._bce_loss(logits, target, mask)
+    def _count_pair_loss(
+        self,
+        logits: torch.Tensor,
+        target: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Masked Pairwise Conditional Count Loss.
+
+        logits: [B, C, T], raw logits
+        target: [B, C, T], multi-hot labels
+        mask:   [B, C, T], valid positions
+
+        Only valid route-frame pairs with exactly one
+        positive count label are supervised.
+
+        Returns:
+            count_loss: scalar tensor
+            active_count: number of valid active pairs
+        """
+
+        single_idx = self.count_single_idx.to(logits.device)
+        multi_idx = self.count_multi_idx.to(logits.device)
+
+        # FP32 for numerically stable logit differences.
+        z = logits.float()
+
+        # Extract the logits of all 12 route pairs.
+        # Shape: [B, 12, T]
+        z_single = z.index_select(1, single_idx)
+        z_multi = z.index_select(1, multi_idx)
+
+        # Ground-truth count labels.
+        y_single = target.index_select(1, single_idx)
+        y_multi = target.index_select(1, multi_idx)
+
+        # Both label positions must be valid.
+        valid_single = mask.index_select(1, single_idx).bool()
+        valid_multi = mask.index_select(1, multi_idx).bool()
+
+        valid_pair = valid_single & valid_multi
+
+        # Valid states:
+        # (1, 0): exactly one vehicle
+        # (0, 1): at least two vehicles
+        #
+        # Excluded states:
+        # (0, 0): inactive route
+        # (1, 1): ambiguous ground truth
+
+        single_only = (y_single == 1) & (y_multi == 0)
+        multi_only = (y_single == 0) & (y_multi == 1)
+
+        active_mask = valid_pair & (single_only | multi_only)
+
+        # Relative count logits.
+        count_logits = z_multi - z_single
+
+        # Number of valid active route-frame pairs.
+        active_count = active_mask.sum()
+
+        # Select only valid active pairs.
+        selected_logits = count_logits[active_mask]
+        selected_targets = y_multi[active_mask].float()
+
+        # Sum reduction also returns differentiable zero
+        # when there are no valid active pairs.
+        count_loss = F.binary_cross_entropy_with_logits(
+            selected_logits,
+            selected_targets,
+            reduction="sum",
+        )
+
+        count_loss = count_loss / active_count.clamp_min(1)
+
+        return count_loss, active_count
+
+
+    # def _stage_loss(self, logits: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    #     loss = self._bce_loss(logits, target, mask)
+    #     if self.smoothing_weight > 0:
+    #         loss = loss + self.smoothing_weight * self._temporal_smoothing_loss(logits, mask)
+    #     return loss
+
+
+    def _stage_loss(
+        self,
+        logits: torch.Tensor,
+        target: torch.Tensor,
+        mask: torch.Tensor,
+        diagnostics=None,
+    ) -> torch.Tensor:
+
+        if self.group_softmax:
+            return self._group_stage_loss(logits, target, mask)
+
+        # Original classification loss.
+        bce_loss = self._bce_loss(logits, target, mask)
+        loss = bce_loss
+
+        # Original temporal smoothing loss.
+        smooth_loss = logits.new_tensor(0.0)
+
         if self.smoothing_weight > 0:
-            loss = loss + self.smoothing_weight * self._temporal_smoothing_loss(logits, mask)
+            smooth_loss = self._temporal_smoothing_loss(
+                logits, mask
+            )
+            loss = loss + self.smoothing_weight * smooth_loss
+
+        # Additional conditional count loss.
+        if self.lambda_count > 0:
+
+            count_loss, active_count = self._count_pair_loss(
+                logits,
+                target,
+                mask,
+            )
+
+            loss = loss + self.lambda_count * count_loss
+
+            # Record loss components without affecting gradients.
+            if diagnostics is not None:
+                diagnostics.append(
+                    torch.stack([
+                        bce_loss.detach().float(),
+                        smooth_loss.detach().float(),
+                        count_loss.detach().float(),
+                        active_count.detach().float(),
+                    ])
+                )
+
         return loss
+
 
     def _collect_scores(
         self,
@@ -536,7 +832,7 @@ class Trainer:
         per_class_true: Dict[int, List[float]],
         per_class_scores: Dict[int, List[float]],
     ) -> None:
-        probs = torch.sigmoid(logits).detach().cpu()
+        probs = self.model.probabilities(logits).detach().cpu()
         target_cpu = target.detach().cpu()
         mask_cpu = mask.detach().cpu()
 
@@ -590,6 +886,8 @@ class Trainer:
         for epoch in range(num_epochs):
             epoch_loss = 0.0
             num_batches = 0
+            epoch_count_stats = None
+
             per_class_true = {c: [] for c in range(self.num_classes)}
             per_class_scores = {c: [] for c in range(self.num_classes)}
 
@@ -601,12 +899,35 @@ class Trainer:
                 optimizer.zero_grad()
                 predictions = self.model(batch_input)  # [S, B, C, T]
 
+                # loss = predictions.new_tensor(0.0)
+                # for p in predictions:
+                #     loss = loss + self._stage_loss(p, target, mask)
+
+                # loss.backward()
+                # optimizer.step()
                 loss = predictions.new_tensor(0.0)
+
+                stage_stats = [] if self.lambda_count > 0 else None
+
                 for p in predictions:
-                    loss = loss + self._stage_loss(p, target, mask)
+                    loss = loss + self._stage_loss(
+                        p,
+                        target,
+                        mask,
+                        diagnostics=stage_stats,
+                    )
 
                 loss.backward()
                 optimizer.step()
+
+                # Accumulate loss components for each stage.
+                if stage_stats is not None:
+                    batch_stats = torch.stack(stage_stats)
+
+                    if epoch_count_stats is None:
+                        epoch_count_stats = batch_stats
+                    else:
+                        epoch_count_stats = epoch_count_stats + batch_stats
 
                 epoch_loss += float(loss.item())
                 num_batches += 1
@@ -615,9 +936,41 @@ class Trainer:
             batch_gen.reset()
             train_mAP, _ = self._compute_map(per_class_true, per_class_scores)
             mean_epoch_loss = epoch_loss / max(num_batches, 1)
+
+            if epoch_count_stats is not None:
+
+                stage_names = ["PG"] + [
+                    f"R{i + 1}" for i in range(len(self.model.Rs))
+                ]
+
+                stats_cpu = epoch_count_stats.cpu().tolist()
+                denominator = max(num_batches, 1)
+
+                for stage_idx, stage_name in enumerate(stage_names):
+
+                    bce_sum, smooth_sum, count_sum, active_sum = (
+                        stats_cpu[stage_idx]
+                    )
+
+                    mean_bce = bce_sum / denominator
+                    mean_smooth = smooth_sum / denominator
+                    mean_count = count_sum / denominator
+
+                    weighted_smooth = self.smoothing_weight * mean_smooth
+                    weighted_count = self.lambda_count * mean_count
+
+                    logger.info(
+                        f"[epoch {epoch + 1}] {stage_name}: "
+                        f"BCE={mean_bce:.6f}, "
+                        f"Smooth={mean_smooth:.6f}, "
+                        f"WeightedSmooth={weighted_smooth:.6f}, "
+                        f"Count={mean_count:.6f}, "
+                        f"WeightedCount={weighted_count:.6f}, "
+                        f"ActivePairs={int(active_sum)}"
+                    )
             
             #
-            probs = torch.sigmoid(predictions[-1]).detach()
+            probs = self.model.probabilities(predictions[-1]).detach()
             logger.info(
                 "prob mean %.6f, max %.6f, min %.6f"
                 % (probs.mean().item(), probs.max().item(), probs.min().item())
@@ -721,10 +1074,31 @@ class Trainer:
 
         with torch.no_grad():
             while batch_gen.has_next():
-                batch_input, batch_target, mask = batch_gen.next_batch(1)
-                batch_input = batch_input.to(device)
-                target, mask = self._prepare_target_and_mask(batch_target, mask, device)
+                # Temporarily load full-resolution features and GT.
+                sample_rate = batch_gen.sample_rate
+
+                try:
+                    batch_gen.sample_rate = 1
+                    batch_input, batch_target, mask = batch_gen.next_batch(1)
+                finally:
+                    batch_gen.sample_rate = sample_rate
+
+                full_len = batch_input.shape[-1]
+
+                # Downsample input features only.
+                batch_input = batch_input[:, :, ::sample_rate].to(device)
+
+                target, mask = self._prepare_target_and_mask(
+                    batch_target, mask, device
+                )
+
                 predictions = self.model(batch_input)
+
+                # Restore predictions from all stages to full resolution.
+                if sample_rate > 1:
+                    predictions = predictions.repeat_interleave(
+                        sample_rate, dim=-1
+                    )[..., :full_len]
 
                 # Keep the original validation behavior for checkpoint selection.
                 self._collect_scores(
@@ -740,7 +1114,7 @@ class Trainer:
                 if stage_diagnostics:
                     mask_cpu = mask.detach().cpu()
                     for stage_idx, stage_name in enumerate(stage_names):
-                        stage_probs = torch.sigmoid(
+                        stage_probs = self.model.probabilities(
                             predictions[stage_idx]
                         ).detach().cpu()
 
@@ -804,6 +1178,12 @@ class Trainer:
         same way as features before AP/mAP calculation.
         """
         os.makedirs(results_dir, exist_ok=True)
+
+        # analysis
+        probability_dir = os.path.join(results_dir, "probabilities")
+        os.makedirs(probability_dir, exist_ok=True)
+        #
+
         device = torch.device(device)
         self.model.eval()
         self.model.to(device)
@@ -881,6 +1261,7 @@ class Trainer:
         with torch.no_grad():
             for vid in list_of_vids:
                 features = np.load(os.path.join(features_path, vid.split(".")[0] + ".npy"))
+                full_len = features.shape[1]
                 features = features[:, ::sample_rate]
 
                 input_x = torch.tensor(features, dtype=torch.float32).unsqueeze(0).to(device)
@@ -891,7 +1272,7 @@ class Trainer:
                 # Final-stage prediction.
                 # Normal prediction behavior still uses only the last stage.
                 probs = (
-                    torch.sigmoid(predictions[-1])
+                    self.model.probabilities(predictions[-1])
                     .detach()
                     .cpu()
                     .numpy()[0]
@@ -900,13 +1281,19 @@ class Trainer:
                 # Only compute all-stage probabilities when diagnostics is enabled.
                 if stage_diagnostics:
                     stage_probs = (
-                        torch.sigmoid(predictions)
+                        self.model.probabilities(predictions)
                         .detach()
                         .cpu()
                         .numpy()[:, 0]
                     )  # [S, C, T]
                 else:
                     stage_probs = None
+                
+                probs = np.repeat(probs, sample_rate, axis=-1)[..., :full_len]
+                if stage_probs is not None:
+                    stage_probs = np.repeat(
+                        stage_probs, sample_rate, axis=-1
+                    )[..., :full_len]
 
 
                 # Optional mAP computation.
@@ -924,8 +1311,6 @@ class Trainer:
 
                     # Select only the classes used by the model.
                     gt_labels = gt_labels[:self.num_classes, :]
-                    
-                    gt_labels = gt_labels[:, ::sample_rate]
 
                     # seq_len = min(probs.shape[1], gt_labels.shape[1])
                     # for c in range(self.num_classes):
@@ -973,6 +1358,35 @@ class Trainer:
                 else:
                     seq_len = probs.shape[1]
 
+
+                # analysis
+                # Save probabilities before thresholding.
+                # predictions: [num_stages, B, C, T]
+                clip_name = vid.split("/")[-1].split(".")[0]
+
+                for stage_idx in range(predictions.shape[0]):
+
+                    stage_name = "PG" if stage_idx == 0 else f"R{stage_idx}"
+
+                    stage_dir = os.path.join(probability_dir, stage_name)
+                    os.makedirs(stage_dir, exist_ok=True)
+
+                    clip_stage_probs = (
+                        self.model.probabilities(predictions[stage_idx])
+                        .detach()
+                        .cpu()
+                        .numpy()[0]
+                    )  # [C, T]
+
+                    # Preserve the historical legacy export. For group modes,
+                    # align all external arrays to the full-resolution timeline.
+                    if self.group_softmax and sample_rate > 1:
+                        clip_stage_probs = np.repeat(clip_stage_probs, sample_rate, axis=-1)[..., :full_len]
+                    np.save(
+                        os.path.join(stage_dir, clip_name + ".npy"),
+                        clip_stage_probs[:, :seq_len].T.astype(np.float32)
+                    )
+                #
                 # Write frame-level multi-label recognition.
                 binary_pred = (probs[:, :seq_len] >= threshold).astype(np.int32)
                 recognition = []
@@ -980,12 +1394,64 @@ class Trainer:
                     labels = [idx_to_action[i] for i in range(self.num_classes) if binary_pred[i, t] == 1]
                     line = " ".join(labels) if labels else "background"
                     # Match official behavior: if features were sampled, repeat predictions.
-                    for _ in range(sample_rate):
-                        recognition.append(line)
+                    recognition.append(line)
 
                 f_name = vid.split("/")[-1].split(".")[0]
                 with open(os.path.join(results_dir, f_name), "w") as f_ptr:
                     f_ptr.write("\n".join(recognition))
+                
+
+                # Save continuous scores for offline analysis.
+                # Output layout: [T, C]
+                # Timeline: sampled frames
+
+                if stage_diagnostics:
+
+                    stage_logits_np = (
+                        self.model.export_logits(predictions)
+                        .detach()
+                        .float()
+                        .cpu()
+                        .numpy()[:, 0]
+                    )  # [S, C, T]
+                    if self.group_softmax and sample_rate > 1:
+                        stage_logits_np = np.repeat(stage_logits_np, sample_rate, axis=-1)[..., :full_len]
+
+                    for stage_idx, stage_name in enumerate(stage_names):
+
+                        prob_dir = os.path.join(
+                            results_dir,
+                            "probabilities",
+                            stage_name,
+                        )
+
+                        logit_dir = os.path.join(
+                            results_dir,
+                            "logits",
+                            stage_name,
+                        )
+
+                        os.makedirs(prob_dir, exist_ok=True)
+                        os.makedirs(logit_dir, exist_ok=True)
+
+                        stage_prob_tc = stage_probs[
+                            stage_idx, :, :seq_len
+                        ].T.astype(np.float32)
+
+                        stage_logit_tc = stage_logits_np[
+                            stage_idx, :, :seq_len
+                        ].T.astype(np.float32)
+
+                        np.save(
+                            os.path.join(prob_dir, f_name + ".npy"),
+                            stage_prob_tc,
+                        )
+
+                        np.save(
+                            os.path.join(logit_dir, f_name + ".npy"),
+                            stage_logit_tc,
+                        )
+
 
         if gt_path is not None:
             mAP, per_class_ap = self._compute_map(
