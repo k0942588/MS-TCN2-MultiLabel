@@ -8,6 +8,8 @@ import argparse
 import random
 import re
 import math
+import json
+import hashlib
 
 os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
@@ -27,6 +29,8 @@ parser.add_argument('--split', default='1')
 # features_dim is the original I3D channel count, not the concatenated count.
 parser.add_argument('--features_dim', default=None, type=int)
 parser.add_argument('--feature_mode', choices=['i3d','spatial','concat','separate'], default=None)
+parser.add_argument('--feature_source', choices=['v1','v2a'], default=None, help='Auxiliary representation; inferred for tagged checkpoints')
+parser.add_argument('--motion_root', default=None, help='V2-A extraction output directory containing metadata.json and hard/')
 parser.add_argument('--spatial_root', default=None, help='Root containing hard/ and soft/ subdirectories')
 parser.add_argument('--spatial_assignment', choices=['hard','soft'], default=None)
 parser.add_argument('--spatial_dim', type=int, default=None)
@@ -134,7 +138,64 @@ if args.action == 'predict' and args.predict_model_path:
     elif args.feature_mode not in (None, 'i3d'):
         print('WARNING: untagged checkpoint; using explicitly supplied spatial configuration.')
 
+# The V2-A checkpoint tag identifies the extraction configuration, not just D.
+# Do not infer direction assignment from spatial_assignment (the grid is hard).
 args.feature_mode = args.feature_mode or 'i3d'
+expected_motion_id = None
+if args.action == 'predict' and args.predict_model_path:
+    checkpoint_name = os.path.basename(args.predict_model_path)
+    motion_tag = re.search(r'_v2a-([0-9a-f]{16})(?=_|\.model$|$)', checkpoint_name)
+    if '_v2a-' in checkpoint_name and not motion_tag:
+        parser.error('Malformed V2-A checkpoint tag')
+    inferred_source = 'v2a' if motion_tag else 'v1'
+    if args.feature_source is not None and args.feature_source != inferred_source:
+        parser.error('feature_source conflicts with checkpoint tag')
+    args.feature_source = inferred_source
+    expected_motion_id = motion_tag.group(1) if motion_tag else None
+args.feature_source = args.feature_source or 'v1'
+args.motion_id = None
+args.motion_metadata = None
+if args.feature_source == 'v2a':
+    if args.dataset != 'carom' or args.feature_mode == 'i3d':
+        parser.error('V2-A requires CAROM and spatial/concat/separate feature mode')
+    if args.spatial_root is not None:
+        parser.error('For V2-A use --motion_root, not --spatial_root')
+    args.motion_root = args.motion_root or os.path.join('./data', 'carom', 'motion_features_carom',
+        'g16_b4_dt0.5_s0.5_fps30_soft')
+    with open(os.path.join(args.motion_root, 'metadata.json'), encoding='utf-8-sig') as f:
+        m = json.load(f)
+    if (m.get('feature') != 'CAROM_V2A_motion_grid' or m.get('version') != 1
+            or m.get('shape') != '[D,T]' or m.get('dtype') != 'float32'
+            or m.get('spatial_assignment') != 'hard'
+            or m.get('direction_assignment') not in ('hard', 'soft')
+            or m.get('flatten_order') != '((y*G+x)*(B+2)+channel)'
+            or m.get('direction_order') != 'clockwise from up, then Static, Unknown'):
+        parser.error('Unsupported V2-A metadata format')
+    g, b = m['grid_size'], m['direction_bins']
+    if type(g) is not int or type(b) is not int or g <= 0 or b <= 0 or b % 4:
+        parser.error('Invalid V2-A grid size or direction bins')
+    d = g*g*(b+2)
+    if m['dimension'] != d or (args.spatial_dim is not None and args.spatial_dim != d):
+        parser.error('V2-A dimension conflicts with metadata or checkpoint')
+    if args.spatial_assignment not in (None, 'hard'):
+        parser.error('V2-A spatial assignment is hard (direction assignment is independent)')
+    args.spatial_dim, args.spatial_assignment = d, 'hard'
+    # Fingerprint representation parameters, excluding paths/splits/file counts.
+    # A separately extracted test split with the same parameters is allowed.
+    keys = ('feature','version','grid_size','direction_bins','dimension','shape','dtype',
+            'flatten_order','direction_order','direction_assignment','spatial_assignment',
+            'fps','delta_frames','delta_seconds_actual','static_threshold_mps',
+            'static_speed_definition','direction_coordinates','matching','observed_only',
+            'edge_tolerance_px','outside_policy','augmentation')
+    config = {k: m[k] for k in keys}
+    canonical = json.dumps(config, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    args.motion_id = hashlib.sha256(canonical.encode()).hexdigest()[:16]
+    if expected_motion_id is not None and expected_motion_id != args.motion_id:
+        parser.error(f'V2-A metadata mismatch: checkpoint={expected_motion_id}, feature={args.motion_id}. Check --motion_root.')
+    args.motion_metadata = canonical
+    print(f'V2-A configuration: {canonical}; id={args.motion_id}')
+elif args.motion_root is not None:
+    parser.error('--motion_root requires V2-A feature source')
 args.features_dim = 2048 if args.features_dim is None else args.features_dim
 args.spatial_dim = 256 if args.spatial_dim is None else args.spatial_dim
 args.spatial_assignment = args.spatial_assignment or 'hard'
@@ -180,11 +241,12 @@ features_path = "./data/"+args.dataset+"/features/"
 gt_path = "./data/"+args.dataset+"/groundTruth/"
 args.spatial_features_path = None
 if args.feature_mode != 'i3d':
-    spatial_root = args.spatial_root or os.path.join('./data', args.dataset, 'spatial_features_carom')
+    spatial_root = (args.motion_root if args.feature_source == 'v2a' else
+                    args.spatial_root or os.path.join('./data', args.dataset, 'spatial_features_carom'))
     args.spatial_features_path = os.path.join(spatial_root, args.spatial_assignment)
 feature_loader = FeatureLoader(features_path, args.features_dim, args.feature_mode,
                                args.spatial_features_path, args.spatial_dim)
-print(f'Feature mode={args.feature_mode}, input dim={feature_loader.input_dim}, '
+print(f'Feature source={args.feature_source}, mode={args.feature_mode}, input dim={feature_loader.input_dim}, '
       f'spatial path={args.spatial_features_path}, scale={args.spatial_scale}')
 # Preflight every exact clip name and full-length feature header before training/prediction.
 # No feature data are concatenated or copied in this check.

@@ -10,7 +10,13 @@ set -euo pipefail
 # PREDICT_MODEL="train_aug/best_R3_sigmoid_pw1_s0.15_tau4_lr0.0003_bz1.model"
 # seed_all: predict the four seed-control best checkpoints.
 # Or select a seed run directory / one checkpoint / legacy model directory.
-PREDICT_MODEL="${PREDICT_MODEL:-seed_all}"
+# v2a_all selects the two best checkpoints from the default motion variant.
+PREDICT_MODEL="${PREDICT_MODEL:-v2a_all}"
+SEED="${SEED:-1538574472}"
+MOTION_ROOT="${MOTION_ROOT:-}"
+DEFAULT_MOTION_ROOT="./data/carom/motion_features_carom/g16_b4_dt0.5_s0.5_fps30_soft"
+MOTION_VARIANT="$(basename -- "${MOTION_ROOT:-$DEFAULT_MOTION_ROOT}")"
+V2A_SCALE="${V2A_SCALE:-1.0}"
 SEEDS=(42 2026)
 SEED_TRAIN_GROUP="train_aug"
 SEED_RUNS=(i3d_scale1.0 concat_scale3.0)
@@ -20,7 +26,7 @@ PREDICT_SET="${PREDICT_SET:-val_aug}"             # val / val_aug / test / test_
 LABEL_SET="vehicle"             # all=32 classes; vehicle=24 classes (0..23)
 STAGE_DIAGNOSTICS=true  # true / false
 
-GPU_ID=4
+GPU_ID="${GPU_ID:-3}"
 DATASET="carom"
 SPLIT=1
 SPLIT_DIR="./data/carom/splits"
@@ -40,7 +46,8 @@ NUM_F_MAPS=64
 # Blank means infer from new checkpoint tag (old standard checkpoints default to I3D).
 FEATURES_DIM=""
 FEATURE_MODE=""
-SPATIAL_ROOT="./data/carom/spatial_features_carom"
+SPATIAL_ROOT="${SPATIAL_ROOT:-}"
+FEATURE_SOURCE="${FEATURE_SOURCE:-}"
 SPATIAL_ASSIGNMENT=""
 SPATIAL_DIM=""
 SPATIAL_SCALE=""
@@ -66,7 +73,21 @@ fi
 # Resolve checkpoint selection before starting any prediction.
 CHECKPOINTS=()
 MODEL_ROOT_ABS="$(realpath -m -- "$MODEL_ROOT")"
-if [[ "$PREDICT_MODEL" == "seed_all" ]]; then
+if [[ "$PREDICT_MODEL" == "v2a_all" ]]; then
+  MODEL_TARGET="$MODEL_ROOT/$SEED_TRAIN_GROUP/seed_experiment/seed_${SEED}"
+  shopt -s nullglob
+  for mode in spatial concat; do
+    scale=1.0
+    [[ "$mode" != concat ]] || scale="$V2A_SCALE"
+    run="$MODEL_TARGET/v2a_${MOTION_VARIANT}_${mode}_scale${scale}"
+    matches=("$run"/best_*_v2a-*.model)
+    if (( ${#matches[@]} != 1 )); then
+      echo "ERROR: expected exactly one V2-A best checkpoint in $run" >&2; exit 1
+    fi
+    CHECKPOINTS+=("${matches[0]}")
+  done
+  shopt -u nullglob
+elif [[ "$PREDICT_MODEL" == "seed_all" ]]; then
   MODEL_TARGET="$MODEL_ROOT/$SEED_TRAIN_GROUP/seed_experiment"
   TAG="best_R0_group_softmax36_pw1_s0.15_tau4_lr0.0003_bz1"
   for seed in "${SEEDS[@]}"; do
@@ -156,7 +177,10 @@ done
 
 export CUDA_VISIBLE_DEVICES="$GPU_ID"
 
-FEATURE_ARGS=(--spatial_root "$SPATIAL_ROOT")
+FEATURE_ARGS=()
+[[ -z "$SPATIAL_ROOT" ]] || FEATURE_ARGS+=(--spatial_root "$SPATIAL_ROOT")
+[[ -z "$MOTION_ROOT" ]] || FEATURE_ARGS+=(--motion_root "$MOTION_ROOT")
+[[ -z "$FEATURE_SOURCE" ]] || FEATURE_ARGS+=(--feature_source "$FEATURE_SOURCE")
 [[ -z "$FEATURES_DIM" ]] || FEATURE_ARGS+=(--features_dim "$FEATURES_DIM")
 [[ -z "$FEATURE_MODE" ]] || FEATURE_ARGS+=(--feature_mode "$FEATURE_MODE")
 [[ -z "$SPATIAL_ASSIGNMENT" ]] || FEATURE_ARGS+=(--spatial_assignment "$SPATIAL_ASSIGNMENT")

@@ -595,6 +595,11 @@ class Trainer:
             if self.feature_mode == "separate":
                 self.checkpoint_tag += f"-h{self.spatial_hidden_dim}"
 
+        # V2-A changes only the auxiliary input, never the temporal architecture.
+        self.motion_id = getattr(init_args[0], "motion_id", None)
+        if self.motion_id is not None:
+            self.checkpoint_tag += f"_v2a-{self.motion_id}"
+
         # Checkpoint policy.
         # save_best_only=True: only save best.model based on validation mAP.
         # save_every=N: when save_best_only=False, save epoch checkpoints every N epochs.
@@ -638,6 +643,10 @@ class Trainer:
 
         logger.info(f"num_layers_PG = {num_layers_PG}")
         logger.info(f"feature_mode = {self.feature_mode}")
+        logger.info(f"feature_source = {getattr(init_args[0], 'feature_source', 'v1')}")
+        if self.motion_id is not None:
+            logger.info(f"motion_id = {self.motion_id}")
+            logger.info(f"motion_metadata = {getattr(init_args[0], 'motion_metadata', None)}")
         logger.info(f"i3d_dim = {self.i3d_dim}")
         if self.feature_mode != "i3d":
             logger.info(f"spatial_assignment = {self.spatial_assignment}")

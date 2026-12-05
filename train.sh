@@ -4,8 +4,8 @@ set -euo pipefail
 # ==========================================
 # MS-TCN2 MultiLabel training configuration
 # ==========================================
-GPU_ID=4
-SEED=2026              # Random seed; original baseline: 1538574472
+GPU_ID="${GPU_ID:-4}"
+SEED="${SEED:-1538574472}"              # Random seed; original baseline: 1538574472
 DATASET="carom"
 SPLIT=1
 SPLIT_DIR="./data/carom/splits"
@@ -14,10 +14,10 @@ LABEL_SET="vehicle"      # all = 32 labels; vehicle = indices 0..23 (24 labels)
 TRAIN_SET="train_aug"       # train / train_aug
 VAL_SET="val_aug"           # val / val_aug
 
-NUM_EPOCHS=500
+NUM_EPOCHS="${NUM_EPOCHS:-500}"
 NUM_LAYERS_PG=11
 NUM_LAYERS_R=10
-NUM_R=0
+NUM_R=3
 NUM_F_MAPS=64
 LR=0.0003
 POS_WEIGHT=1
@@ -34,14 +34,34 @@ COUNT_BALANCE_BETA=0.0
 # Positive route BCE weight; background and count terms are unchanged.
 ROUTE_POS_WEIGHT=1.0
 # ===== Input feature experiment =====
+FEATURE_SOURCE="${FEATURE_SOURCE:-v2a}"  # v1 / v2a
 # i3d = baseline; spatial = spatial only; concat = direct / scaled; separate = two projections.
-FEATURE_MODE="i3d"
+FEATURE_MODE="spatial"
+
+if [[ "$FEATURE_SOURCE" == v2a ]]; then
+  FEATURE_MODE="${FEATURE_MODE:-concat}"
+else
+  FEATURE_MODE="${FEATURE_MODE:-i3d}"
+fi
+# I3D-only never needs an auxiliary source.
+if [[ "$FEATURE_MODE" == i3d ]]; then FEATURE_SOURCE=v1; fi
 FEATURES_DIM=2048              # I3D dimension, NOT total dimension
-SPATIAL_ROOT="./data/carom/spatial_features_carom"
-SPATIAL_ASSIGNMENT="hard"      # hard / soft
-SPATIAL_DIM=256
-SPATIAL_SCALE=1.0  # concat only: 1.0 plain; e.g. 3.0 scaled
-SPATIAL_HIDDEN_DIM=16          # separate only: 64-16=48 I3D, 16 spatial
+SPATIAL_ROOT="${SPATIAL_ROOT:-./data/carom/spatial_features_carom}"
+MOTION_ROOT="./data/carom/motion_features_carom/geotrax_g16_b4_dt0.5_s0.5_fps30_soft"
+SPATIAL_ASSIGNMENT="${SPATIAL_ASSIGNMENT:-hard}"  # grid assignment, NOT motion direction
+SPATIAL_SCALE="${SPATIAL_SCALE:-1.0}"
+SPATIAL_HIDDEN_DIM="${SPATIAL_HIDDEN_DIM:-16}"
+case "$FEATURE_SOURCE" in
+  v2a)
+    # Read D from metadata in main.py. Explicit override must agree if provided.
+    SPATIAL_DIM="${SPATIAL_DIM:-}"
+    FEATURE_ARGS=(--feature_source v2a --motion_root "$MOTION_ROOT") ;;
+  v1)
+    SPATIAL_DIM="${SPATIAL_DIM:-256}"
+    FEATURE_ARGS=(--feature_source v1 --spatial_root "$SPATIAL_ROOT") ;;
+  *) echo "ERROR: FEATURE_SOURCE must be v1 or v2a" >&2; exit 1 ;;
+esac
+[[ -z "$SPATIAL_DIM" ]] || FEATURE_ARGS+=(--spatial_dim "$SPATIAL_DIM")
 
 # Save train -> no_aug, train_aug -> train_aug so predict.sh can find them.
 if [[ "$TRAIN_SET" == "train_aug" ]]; then
@@ -67,6 +87,18 @@ fi
 if [[ "$FEATURE_MODE" == "separate" ]]; then
   RUN_NAME="${RUN_NAME}_h${SPATIAL_HIDDEN_DIM}"
 fi
+if [[ "$FEATURE_SOURCE" == v2a ]]; then
+  MOTION_VARIANT="$(basename -- "$MOTION_ROOT")"
+  if [[ ! "$MOTION_VARIANT" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    echo "ERROR: use a unique motion root folder name containing only letters, digits, dots, underscores or hyphens" >&2
+    exit 1
+  fi
+  RUN_NAME="v2a_${MOTION_VARIANT}_${RUN_NAME}"
+fi
+if [[ "$NUM_R" != "0" ]]; then
+    RUN_NAME="${RUN_NAME}_R${NUM_R}"
+fi
+
 MODEL_DIR="$MODEL_DIR/seed_experiment/seed_${SEED}/${RUN_NAME}"
 RESULTS_DIR="${MODEL_DIR/#.\/models\//.\/results\/}"
 
@@ -86,6 +118,10 @@ for bundle in \
     exit 1
   fi
 done
+
+if [[ "$FEATURE_SOURCE" == v2a && ! -f "$MOTION_ROOT/metadata.json" ]]; then
+  echo "ERROR: missing $MOTION_ROOT/metadata.json" >&2; exit 1
+fi
 
 # Reserve this directory atomically: never overwrite a previous run.
 if [[ -e "$RESULTS_DIR" || -L "$RESULTS_DIR" ]]; then
@@ -112,7 +148,7 @@ echo "Model output: $MODEL_DIR"
 echo "Results output: $RESULTS_DIR"
 echo "Count balance beta: $COUNT_BALANCE_BETA"
 echo "Route positive weight: $ROUTE_POS_WEIGHT"
-echo "Feature mode: $FEATURE_MODE | spatial: $SPATIAL_ASSIGNMENT | scale: $SPATIAL_SCALE | hidden: $SPATIAL_HIDDEN_DIM"
+echo "Feature source: $FEATURE_SOURCE | mode: $FEATURE_MODE | spatial: $SPATIAL_ASSIGNMENT | scale: $SPATIAL_SCALE | hidden: $SPATIAL_HIDDEN_DIM"
 
 python main.py \
   --action train \
@@ -128,9 +164,8 @@ python main.py \
   --num_layers_PG "$NUM_LAYERS_PG" \
   --feature_mode "$FEATURE_MODE" \
   --features_dim "$FEATURES_DIM" \
-  --spatial_root "$SPATIAL_ROOT" \
+  "${FEATURE_ARGS[@]}" \
   --spatial_assignment "$SPATIAL_ASSIGNMENT" \
-  --spatial_dim "$SPATIAL_DIM" \
   --spatial_scale "$SPATIAL_SCALE" \
   --spatial_hidden_dim "$SPATIAL_HIDDEN_DIM" \
   --num_layers_R "$NUM_LAYERS_R" \
