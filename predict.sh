@@ -8,9 +8,17 @@ set -euo pipefail
 # PREDICT_MODEL="train_aug"                     -> every .model in that folder
 # PREDICT_MODEL="no_aug"                        -> every .model in that folder
 # PREDICT_MODEL="train_aug/best_R3_sigmoid_pw1_s0.15_tau4_lr0.0003_bz1.model"
-PREDICT_MODEL="${PREDICT_MODEL:-/home/oort/MS-TCN2/models/carom/split_1/vehicle/train_aug/count_experiment}"    # default follows TRAIN_SET="train" in train.sh
-PREDICT_SET="val_aug"             # val / val_aug / test / test_aug
+# seed_all: predict the four seed-control best checkpoints.
+# Or select a seed run directory / one checkpoint / legacy model directory.
+PREDICT_MODEL="${PREDICT_MODEL:-seed_all}"
+SEEDS=(42 2026)
+SEED_TRAIN_GROUP="train_aug"
+SEED_RUNS=(i3d_scale1.0 concat_scale3.0)
+# By default, protect prediction outputs from overwriting.
+OVERWRITE="${OVERWRITE:-false}"
+PREDICT_SET="${PREDICT_SET:-val_aug}"             # val / val_aug / test / test_aug
 LABEL_SET="vehicle"             # all=32 classes; vehicle=24 classes (0..23)
+STAGE_DIAGNOSTICS=true  # true / false
 
 GPU_ID=4
 DATASET="carom"
@@ -29,14 +37,19 @@ fi
 NUM_LAYERS_PG=11
 NUM_LAYERS_R=10
 NUM_F_MAPS=64
-FEATURES_DIM=2048
+# Blank means infer from new checkpoint tag (old standard checkpoints default to I3D).
+FEATURES_DIM=""
+FEATURE_MODE=""
+SPATIAL_ROOT="./data/carom/spatial_features_carom"
+SPATIAL_ASSIGNMENT=""
+SPATIAL_DIM=""
+SPATIAL_SCALE=""
+SPATIAL_HIDDEN_DIM=""
 
 # Standard checkpoint tags (including group_softmax36 and group_softmax_implicit) are auto-detected.
 # If the filename has no standard tag, these are used instead.
 DEFAULT_NUM_R=3
 DEFAULT_REFINEMENT_INPUT="sigmoid"
-
-STAGE_DIAGNOSTICS=true  # true / false
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
@@ -50,30 +63,106 @@ if [[ ! -f "$SPLIT_DIR/${PREDICT_SET}.split${SPLIT}.bundle" ]]; then
   exit 1
 fi
 
-# Select by relative folder/checkpoint, or by full path.
-case "$PREDICT_MODEL" in
-  /*|./*|../*) MODEL_TARGET="$PREDICT_MODEL" ;;
-  *) MODEL_TARGET="$MODEL_ROOT/$PREDICT_MODEL" ;;
-esac
-
-if [[ -d "$MODEL_TARGET" ]]; then
-  MODEL_SOURCE="$(basename -- "$MODEL_TARGET")"
-  shopt -s nullglob
-  CHECKPOINTS=("$MODEL_TARGET"/*.model)
-  shopt -u nullglob
-  if (( ${#CHECKPOINTS[@]} == 0 )); then
-    echo "ERROR: no .model checkpoints in $MODEL_TARGET" >&2
+# Resolve checkpoint selection before starting any prediction.
+CHECKPOINTS=()
+MODEL_ROOT_ABS="$(realpath -m -- "$MODEL_ROOT")"
+if [[ "$PREDICT_MODEL" == "seed_all" ]]; then
+  MODEL_TARGET="$MODEL_ROOT/$SEED_TRAIN_GROUP/seed_experiment"
+  TAG="best_R0_group_softmax36_pw1_s0.15_tau4_lr0.0003_bz1"
+  for seed in "${SEEDS[@]}"; do
+    for run in "${SEED_RUNS[@]}"; do
+      case "$run" in
+        i3d_scale1.0) name="$TAG.model" ;;
+        concat_scale3.0) name="${TAG}_sfhard-concat-i2048-d256-a3.0.model" ;;
+        *) echo "ERROR: unsupported seed_all run: $run" >&2; exit 1 ;;
+      esac
+      checkpoint="$MODEL_TARGET/seed_${seed}/$run/$name"
+      if [[ ! -f "$checkpoint" ]]; then
+        echo "ERROR: missing checkpoint: $checkpoint" >&2
+        exit 1
+      fi
+      CHECKPOINTS+=("$checkpoint")
+    done
+  done
+else
+  case "$PREDICT_MODEL" in
+    /*|./*|../*) MODEL_TARGET="$PREDICT_MODEL" ;;
+    *) MODEL_TARGET="$MODEL_ROOT/$PREDICT_MODEL" ;;
+  esac
+  if [[ -d "$MODEL_TARGET" ]]; then
+    shopt -s nullglob
+    # Preserve the original behavior for a non-seed directory.
+    if [[ "$(realpath -m -- "$MODEL_TARGET")" == */seed_experiment/* ]]; then
+      CHECKPOINTS=("$MODEL_TARGET"/best_*.model)
+    else
+      CHECKPOINTS=("$MODEL_TARGET"/*.model)
+    fi
+    shopt -u nullglob
+  elif [[ -f "$MODEL_TARGET" ]]; then
+    CHECKPOINTS=("$MODEL_TARGET")
+  else
+    echo "ERROR: model file or folder does not exist: $MODEL_TARGET" >&2
     exit 1
   fi
-elif [[ -f "$MODEL_TARGET" ]]; then
-  MODEL_SOURCE="$(basename -- "$(dirname -- "$MODEL_TARGET")")"
-  CHECKPOINTS=("$MODEL_TARGET")
-else
-  echo "ERROR: model file or folder does not exist: $MODEL_TARGET" >&2
+fi
+
+if (( ${#CHECKPOINTS[@]} == 0 )); then
+  echo "ERROR: no selected checkpoints in $MODEL_TARGET" >&2
+  exit 1
+fi
+if [[ "$OVERWRITE" != "true" && "$OVERWRITE" != "false" ]]; then
+  echo "ERROR: OVERWRITE must be true or false" >&2
   exit 1
 fi
 
+# Keep the seed and feature run in output paths. Legacy paths are unchanged.
+OUTPUT_DIRS=()
+declare -A SEEN_OUTPUTS=()
+for checkpoint in "${CHECKPOINTS[@]}"; do
+  checkpoint_abs="$(realpath -m -- "$checkpoint")"
+  checkpoint_name="$(basename -- "$checkpoint" .model)"
+  parent="$(dirname -- "$checkpoint_abs")"
+  if [[ "$parent" == "$MODEL_ROOT_ABS/"* ]]; then
+    relative="${parent#"$MODEL_ROOT_ABS/"}"
+    if [[ "$relative" == */seed_experiment/* ]]; then
+      MODEL_SOURCE="${relative#*/seed_experiment/}"
+      MODEL_SOURCE="seed_experiment/$MODEL_SOURCE"
+      # For a non-train_aug seed group, retain the group to avoid collisions.
+      if [[ "$relative" != train_aug/seed_experiment/* ]]; then
+        MODEL_SOURCE="$relative"
+      fi
+    else
+      MODEL_SOURCE="$(basename -- "$parent")"
+    fi
+  else
+    MODEL_SOURCE="$(basename -- "$parent")"
+    if [[ "$parent" == */seed_experiment/* ]]; then
+      MODEL_SOURCE="external_seed_experiment/${parent#/}"
+    fi
+  fi
+  out_dir="$RESULTS_ROOT/$PREDICT_SET/$MODEL_SOURCE/$checkpoint_name"
+  if [[ -n "${SEEN_OUTPUTS[$out_dir]:-}" ]]; then
+    echo "ERROR: selected checkpoints share output directory: $out_dir" >&2
+    exit 1
+  fi
+  SEEN_OUTPUTS["$out_dir"]=1
+  if [[ "$OVERWRITE" == false && ( -e "$out_dir" || -L "$out_dir" ) ]]; then
+    echo "ERROR: output already exists: $out_dir" >&2
+    echo "Rename the previous output or use OVERWRITE=true explicitly." >&2
+    exit 1
+  fi
+  OUTPUT_DIRS+=("$out_dir")
+done
+
 export CUDA_VISIBLE_DEVICES="$GPU_ID"
+
+FEATURE_ARGS=(--spatial_root "$SPATIAL_ROOT")
+[[ -z "$FEATURES_DIM" ]] || FEATURE_ARGS+=(--features_dim "$FEATURES_DIM")
+[[ -z "$FEATURE_MODE" ]] || FEATURE_ARGS+=(--feature_mode "$FEATURE_MODE")
+[[ -z "$SPATIAL_ASSIGNMENT" ]] || FEATURE_ARGS+=(--spatial_assignment "$SPATIAL_ASSIGNMENT")
+[[ -z "$SPATIAL_DIM" ]] || FEATURE_ARGS+=(--spatial_dim "$SPATIAL_DIM")
+[[ -z "$SPATIAL_SCALE" ]] || FEATURE_ARGS+=(--spatial_scale "$SPATIAL_SCALE")
+[[ -z "$SPATIAL_HIDDEN_DIM" ]] || FEATURE_ARGS+=(--spatial_hidden_dim "$SPATIAL_HIDDEN_DIM")
 
 DIAGNOSTICS_ARGS=()
 if [[ "$STAGE_DIAGNOSTICS" == "true" ]]; then
@@ -87,10 +176,16 @@ echo "Model selection:  $MODEL_TARGET"
 echo "Checkpoints: ${#CHECKPOINTS[@]}"
 echo "Length policy: min(Feature, GT) in model.py"
 
-for checkpoint in "${CHECKPOINTS[@]}"; do
-  checkpoint_name="$(basename -- "$checkpoint" .model)"
-  out_dir="$RESULTS_ROOT/$PREDICT_SET/$MODEL_SOURCE/$checkpoint_name"
-  mkdir -p "$out_dir"
+for i in "${!CHECKPOINTS[@]}"; do
+  checkpoint="${CHECKPOINTS[$i]}"
+  out_dir="${OUTPUT_DIRS[$i]}"
+  # Reserve each output atomically to protect concurrent prediction processes.
+  if [[ "$OVERWRITE" == true ]]; then
+    mkdir -p -- "$out_dir"
+  else
+    mkdir -p -- "$(dirname -- "$out_dir")"
+    mkdir -- "$out_dir"
+  fi
   echo
   echo "============================="
   echo "Predicting: $checkpoint"
@@ -104,9 +199,10 @@ for checkpoint in "${CHECKPOINTS[@]}"; do
     --split "$SPLIT" \
     --split_dir "$SPLIT_DIR" \
     --predict_set "$PREDICT_SET" \
+    --model_dir "$(dirname -- "$checkpoint")" \
     --predict_model_path "$checkpoint" \
     --results_dir "$out_dir" \
-    --features_dim "$FEATURES_DIM" \
+    "${FEATURE_ARGS[@]}" \
     --num_layers_PG "$NUM_LAYERS_PG" \
     --num_layers_R "$NUM_LAYERS_R" \
     --num_f_maps "$NUM_F_MAPS" \
@@ -116,4 +212,4 @@ for checkpoint in "${CHECKPOINTS[@]}"; do
 done
 
 echo
-echo "Done. Results under: $RESULTS_ROOT/$PREDICT_SET/$MODEL_SOURCE/"
+echo "Done. Results under: $RESULTS_ROOT/$PREDICT_SET/"

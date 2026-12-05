@@ -39,6 +39,7 @@ import torch.nn.functional as F
 from torch import optim
 from loguru import logger
 from sklearn.metrics import average_precision_score
+from batch_gen import FeatureLoader, read_gt
 
 
 class MS_TCN2(nn.Module):
@@ -62,6 +63,11 @@ class MS_TCN2(nn.Module):
         num_classes: int,
         refinement_input: str = "sigmoid",
         group_pairs=None,
+        feature_mode="i3d",
+        i3d_dim=None,
+        spatial_dim=256,
+        spatial_scale=1.0,
+        spatial_hidden_dim=16,
     ):
         super(MS_TCN2, self).__init__()
         if refinement_input not in {"sigmoid", "logits", "group_softmax", "group_softmax_implicit"}:
@@ -87,7 +93,9 @@ class MS_TCN2(nn.Module):
         # Preserve exactly the original module construction and RNG order for
         # sigmoid/logits. Only explicit group_softmax changes the channel count.
         self.PG = Prediction_Generation(
-            num_layers_PG, num_f_maps, dim, self.internal_channels
+            num_layers_PG, num_f_maps, dim, self.internal_channels,
+            feature_mode=feature_mode, i3d_dim=i3d_dim, spatial_dim=spatial_dim,
+            spatial_scale=spatial_scale, spatial_hidden_dim=spatial_hidden_dim
         )
         self.Rs = nn.ModuleList([
             copy.deepcopy(Refinement(
@@ -165,10 +173,33 @@ class Prediction_Generation(nn.Module):
     Their outputs are concatenated and fused by a 1x1 convolution.
     """
 
-    def __init__(self, num_layers: int, num_f_maps: int, dim: int, num_classes: int):
+    def __init__(self, num_layers: int, num_f_maps: int, dim: int, num_classes: int,
+                 feature_mode="i3d", i3d_dim=None, spatial_dim=256,
+                 spatial_scale=1.0, spatial_hidden_dim=16):
         super(Prediction_Generation, self).__init__()
         self.num_layers = num_layers
-        self.conv_1x1_in = nn.Conv1d(dim, num_f_maps, 1)
+        self.feature_mode = feature_mode
+        self.i3d_dim = dim if i3d_dim is None else int(i3d_dim)
+        self.spatial_dim = int(spatial_dim)
+        self.spatial_scale = float(spatial_scale)
+        if feature_mode not in ("i3d", "spatial", "concat", "separate"):
+            raise ValueError("Invalid feature_mode")
+        expected = (self.i3d_dim if feature_mode == "i3d" else self.spatial_dim
+                    if feature_mode == "spatial" else self.i3d_dim + self.spatial_dim)
+        if dim != expected or min(self.i3d_dim, self.spatial_dim) <= 0:
+            raise ValueError(f"Input dimension {dim} != expected {expected}")
+        if not np.isfinite(self.spatial_scale) or self.spatial_scale <= 0:
+            raise ValueError("spatial_scale must be finite and positive")
+        if feature_mode != "concat" and self.spatial_scale != 1.0:
+            raise ValueError("Scaling is supported only in concat mode")
+        if feature_mode == "separate":
+            if not 0 < spatial_hidden_dim < num_f_maps:
+                raise ValueError("spatial_hidden_dim must be between 1 and num_f_maps-1")
+            self.conv_i3d_in = nn.Conv1d(self.i3d_dim, num_f_maps - spatial_hidden_dim, 1)
+            self.conv_spatial_in = nn.Conv1d(self.spatial_dim, spatial_hidden_dim, 1)
+        else:
+            # Preserve baseline module name, parameter layout and initialization.
+            self.conv_1x1_in = nn.Conv1d(dim, num_f_maps, 1)
 
         self.conv_dilated_1 = nn.ModuleList(
             [
@@ -204,7 +235,15 @@ class Prediction_Generation(nn.Module):
         self.conv_out = nn.Conv1d(num_f_maps, num_classes, 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        f = self.conv_1x1_in(x)
+        if self.feature_mode == "separate":
+            visual, spatial = x.split((self.i3d_dim, self.spatial_dim), dim=1)
+            f = torch.cat((F.relu(self.conv_i3d_in(visual)),
+                           F.relu(self.conv_spatial_in(spatial))), dim=1)
+        else:
+            if self.feature_mode == "concat" and self.spatial_scale != 1.0:
+                visual, spatial = x.split((self.i3d_dim, self.spatial_dim), dim=1)
+                x = torch.cat((visual, spatial * self.spatial_scale), dim=1)
+            f = self.conv_1x1_in(x)
 
         for i in range(self.num_layers):
             f_in = f
@@ -332,6 +371,7 @@ class Trainer:
         args.smoothing_weight
         args.smoothing_tau
         args.refinement_input
+        args.count_balance_beta (type-preserving group conditional count balancing)
     """
 
     def __init__(self, *init_args, **kwargs):
@@ -413,16 +453,59 @@ class Trainer:
             save_every = kwargs.get("save_every", 1)
             save_optimizer = kwargs.get("save_optimizer", False)
             stage_diagnostics = kwargs.get("stage_diagnostics", False)
+            batch_size = kwargs.get("bz", 1)
+            learning_rate = kwargs.get("lr", 0.0005)
+            num_epochs = kwargs.get("num_epochs", 50)
 
         self.group_softmax = refinement_input in {"group_softmax", "group_softmax_implicit"}
+        # Positive weighting applies ONLY to the route BCE, not count BCE.
+        self.route_pos_weight = float(kwargs.get(
+            "route_pos_weight", getattr(init_args[0], "route_pos_weight", 1.0)))
+        if not np.isfinite(self.route_pos_weight) or self.route_pos_weight <= 0:
+            raise ValueError("route_pos_weight must be finite and > 0")
+        if self.route_pos_weight != 1.0 and not self.group_softmax:
+            raise ValueError("route_pos_weight != 1 requires group_softmax")
+        # Fixed, training-only type-preserving conditional count balancing.
+        # beta=0 keeps the exact original group CE; beta=1 fully balances
+        # v/v+ within each type while preserving each type's total exposure.
+        cfg_beta = getattr(init_args[0], "count_balance_beta", 0.0)
+        self.count_balance_beta = float(kwargs.get("count_balance_beta", cfg_beta))
+        if not np.isfinite(self.count_balance_beta) or not 0.0 <= self.count_balance_beta <= 1.0:
+            raise ValueError("count_balance_beta must be finite and in [0, 1]")
+        if self.count_balance_beta > 0 and not self.group_softmax:
+            raise ValueError("count_balance_beta > 0 requires group_softmax")
+        self.count_balance_weights = None
+        if self.count_balance_beta > 0:
+            if int(batch_size) != 1:
+                raise ValueError("These fixed count balance weights require batch size 1")
+            # Full balance factors from CAROM split 1 train_aug, sample_rate=1,
+            # uniform_clip_mean, GT-only lengths (Count_Distribution_Analysis).
+            # Route pair order is established in main.py, not mapping index order.
+            routes = ("12", "13", "14", "21", "23", "24",
+                      "31", "32", "34", "41", "42", "43")
+            straight = {"13", "24", "31", "42"}
+            full = torch.tensor([
+                (0.9611730459831148, 1.042095862231188) if r in straight
+                else (0.5949870416852877, 3.1319379524241153)
+                for r in routes
+            ], dtype=torch.float32)
+            self.count_balance_weights = (
+                1.0 - self.count_balance_beta + self.count_balance_beta * full
+            )
         if self.group_softmax:
             if dataset != "carom" or num_classes != 24:
                 raise ValueError("group_softmax requires CAROM vehicle-only labels")
             if float(kwargs.get("lambda_count", 0.0)) != 0.0:
                 raise ValueError("Set lambda_count=0 for group_softmax baseline")
             if float(bce_pos_weight) != 1.0 or pos_weight is not None:
-                raise ValueError("group_softmax uses unweighted CE; set bce_pos_weight=1")
+                raise ValueError("group_softmax requires bce_pos_weight=1; use count_balance_beta for conditional count balancing")
 
+        self.feature_mode = kwargs.get("feature_mode", getattr(init_args[0], "feature_mode", "i3d"))
+        self.i3d_dim = int(kwargs.get("i3d_dim", getattr(init_args[0], "features_dim", dim)))
+        self.spatial_dim = int(kwargs.get("spatial_dim", getattr(init_args[0], "spatial_dim", 256)))
+        self.spatial_scale = float(kwargs.get("spatial_scale", getattr(init_args[0], "spatial_scale", 1.0)))
+        self.spatial_hidden_dim = int(kwargs.get("spatial_hidden_dim", getattr(init_args[0], "spatial_hidden_dim", 16)))
+        self.spatial_assignment = kwargs.get("spatial_assignment", getattr(init_args[0], "spatial_assignment", "hard"))
         self.model = MS_TCN2(
             num_layers_PG,
             num_layers_R,
@@ -432,6 +515,8 @@ class Trainer:
             num_classes,
             refinement_input=refinement_input,
             group_pairs=kwargs.get("count_pairs") if self.group_softmax else None,
+            feature_mode=self.feature_mode, i3d_dim=self.i3d_dim, spatial_dim=self.spatial_dim,
+            spatial_scale=self.spatial_scale, spatial_hidden_dim=self.spatial_hidden_dim,
         )
         self.num_classes = num_classes
         self.mse = nn.MSELoss(reduction="none")
@@ -497,6 +582,18 @@ class Trainer:
 
         if self.lambda_count > 0:
             self.checkpoint_tag += f"_count{self.lambda_count:g}"
+        if self.count_balance_beta > 0:
+            self.checkpoint_tag += f"_cbtype{self.count_balance_beta:g}"
+        if self.route_pos_weight != 1.0:
+            self.checkpoint_tag += f"_routepw{self.route_pos_weight:g}"
+
+        if self.feature_mode != "i3d":
+            # Encode all input-architecture settings; predict uses these tags.
+            self.checkpoint_tag += (f"_sf{self.spatial_assignment}-{self.feature_mode}"
+                                    f"-i{self.i3d_dim}-d{self.spatial_dim}"
+                                    f"-a{self.spatial_scale!r}")
+            if self.feature_mode == "separate":
+                self.checkpoint_tag += f"-h{self.spatial_hidden_dim}"
 
         # Checkpoint policy.
         # save_best_only=True: only save best.model based on validation mAP.
@@ -540,6 +637,15 @@ class Trainer:
         logger.info(f"num_f_maps = {num_f_maps}")
 
         logger.info(f"num_layers_PG = {num_layers_PG}")
+        logger.info(f"feature_mode = {self.feature_mode}")
+        logger.info(f"i3d_dim = {self.i3d_dim}")
+        if self.feature_mode != "i3d":
+            logger.info(f"spatial_assignment = {self.spatial_assignment}")
+            logger.info(f"spatial_dim = {self.spatial_dim}")
+            logger.info(f"spatial_scale = {self.spatial_scale}")
+            logger.info(f"spatial_features_path = {getattr(init_args[0], 'spatial_features_path', None)}")
+        if self.feature_mode == "separate":
+            logger.info(f"projection hidden: I3D={num_f_maps-self.spatial_hidden_dim}, Spatial={self.spatial_hidden_dim}")
         logger.info(f"num_layers_R = {num_layers_R}")
         logger.info(f"num_R = {num_R}")
 
@@ -559,7 +665,16 @@ class Trainer:
         logger.info(f"stage_diagnostics = {self.stage_diagnostics}")
 
         logger.info(f"lambda_count = {self.lambda_count}")
-        logger.info("count_weighting = unweighted")
+        logger.info(f"count_balance_beta = {self.count_balance_beta:g}")
+        logger.info(f"route_pos_weight = {self.route_pos_weight:g}")
+        logger.info("route weighting = positive route BCE only; same valid route-frame denominator")
+        if self.count_balance_weights is None:
+            logger.info("count_weighting = unweighted")
+        else:
+            logger.info("count_weighting = type_preserving / fixed train_aug / uniform_clip_mean")
+            logger.info("count_balance_weight_source = CAROM split 1 train_aug, SR=1, GT-only lengths")
+            logger.info(f"count_balance_straight_v_vplus = {self.count_balance_weights[1].tolist()}")
+            logger.info(f"count_balance_turning_v_vplus = {self.count_balance_weights[0].tolist()}")
         logger.info(f"checkpoint_tag = {self.checkpoint_tag}")
 
         if self.lambda_count > 0:
@@ -627,7 +742,7 @@ class Trainer:
         return target, mask_out
 
     def _group_stage_loss(self, logits, target, mask):
-        """Mean CE over valid route-frame pairs + foreground smoothing.
+        """Mean (optionally count-balanced) CE + original foreground smoothing.
 
         00->background, 10->single, 01->multiple; 11 excluded from
         classification and adjacent smoothing for that route only.
@@ -639,9 +754,47 @@ class Trainer:
         valid = m & ~((single == 1) & (multi == 1))
         # 11 has no categorical target; give it a safe index before masking.
         state = (single.long() + 2 * multi.long()).masked_fill(~valid, 0)
-        logp = F.log_softmax(self.model._group_logits(logits), dim=-2)
-        nll = -logp.gather(-2, state.unsqueeze(-2)).squeeze(-2)
-        ce = (nll * valid).sum() / valid.sum().clamp_min(1)
+        group_logits = self.model._group_logits(logits)
+        logp = F.log_softmax(group_logits, dim=-2)
+        denominator = valid.sum().clamp_min(1)
+
+        if self.count_balance_beta == 0.0 and self.route_pos_weight == 1.0:
+            # Keep the original CE computation exactly for old baselines.
+            nll = -logp.gather(-2, state.unsqueeze(-2)).squeeze(-2)
+            ce = (nll * valid).sum() / denominator
+        else:
+            # Exact factorization of 3-state CE:
+            # q = p(v) + p(v+), c = p(v+) / q.
+            # Route logit = logsumexp(z_v, z_v+) - z_bg.
+            # Conditional count logit = z_v+ - z_v.
+            z_bg, z_v, z_multi = group_logits.unbind(dim=-2)
+            active = valid & (state != 0)
+            route_logit = torch.logaddexp(z_v, z_multi) - z_bg
+            count_logit = z_multi - z_v
+            route_nll = F.binary_cross_entropy_with_logits(
+                route_logit, active.to(route_logit.dtype),
+                pos_weight=route_logit.new_tensor(self.route_pos_weight),
+                reduction="none"
+            )
+            count_nll = F.binary_cross_entropy_with_logits(
+                count_logit, (state == 2).to(count_logit.dtype), reduction="none"
+            )
+            if self.count_balance_weights is None:
+                count_weight = 1.0
+            else:
+                weights = self.count_balance_weights.to(
+                    device=logits.device, dtype=logits.dtype
+                )
+                w_v = weights[:, 0].view(1, 12, 1)
+                w_multi = weights[:, 1].view(1, 12, 1)
+                count_weight = torch.where(state == 2, w_multi, w_v)
+
+            # Same denominator as original Group CE. No per-clip weight
+            # normalization and no additional lambda_count term.
+            ce = (
+                (route_nll * valid).sum()
+                + (count_nll * count_weight * active).sum()
+            ) / denominator
         if self.smoothing_weight <= 0 or logits.size(-1) <= 1:
             return ce
         # Keep the two foreground channels per route, as in original BCE
@@ -1170,6 +1323,7 @@ class Trainer:
         use_best_model: bool = True,
         stage_diagnostics: bool = False,
         model_path: Optional[str] = None,
+        feature_loader=None,
     ) -> Optional[float]:
         """Predict multi-label frame labels and optionally compute test mAP.
 
@@ -1258,9 +1412,13 @@ class Trainer:
             )
         #
 
+        if feature_loader is None:
+            if self.feature_mode != "i3d":
+                raise ValueError("Spatial prediction requires the configured FeatureLoader")
+            feature_loader = FeatureLoader(features_path, i3d_dim=self.i3d_dim)
         with torch.no_grad():
             for vid in list_of_vids:
-                features = np.load(os.path.join(features_path, vid.split(".")[0] + ".npy"))
+                features = feature_loader.load(vid)
                 full_len = features.shape[1]
                 features = features[:, ::sample_rate]
 
@@ -1298,19 +1456,7 @@ class Trainer:
 
                 # Optional mAP computation.
                 if gt_path is not None:
-                    gt_file = os.path.join(gt_path, vid.split("/")[-1].split(".")[0] + ".txt")
-                    with open(gt_file, "r") as f:
-                        gt_content = [
-                            line.strip() for line in f if line.strip()
-                        ]
-
-                    gt_labels = np.asarray(
-                        [list(map(int, line.split())) for line in gt_content],
-                        dtype=np.float32,
-                    ).T  # [C, T_full]
-
-                    # Select only the classes used by the model.
-                    gt_labels = gt_labels[:self.num_classes, :]
+                    gt_labels = read_gt(gt_path, vid, self.num_classes).T  # [C,T_full]
 
                     # seq_len = min(probs.shape[1], gt_labels.shape[1])
                     # for c in range(self.num_classes):

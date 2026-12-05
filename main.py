@@ -1,17 +1,19 @@
-#!/usr/bin/python2.7
+#!/usr/bin/env python3
 
 import torch
 from model import Trainer
-from batch_gen import BatchGenerator
+from batch_gen import BatchGenerator, FeatureLoader
 import os
 import argparse
 import random
 import re
+import math
 
 os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-seed = 1538574472
+seed = int(os.environ.get("SEED", "1538574472"))
+print(f"Random Seed: {seed}")
 random.seed(seed)
 torch.manual_seed(seed)
 torch.cuda.manual_seed_all(seed)
@@ -22,7 +24,14 @@ parser.add_argument('--action', default='train')
 parser.add_argument('--dataset', default="gtea")
 parser.add_argument('--split', default='1')
 
-parser.add_argument('--features_dim', default='2048', type=int)
+# features_dim is the original I3D channel count, not the concatenated count.
+parser.add_argument('--features_dim', default=None, type=int)
+parser.add_argument('--feature_mode', choices=['i3d','spatial','concat','separate'], default=None)
+parser.add_argument('--spatial_root', default=None, help='Root containing hard/ and soft/ subdirectories')
+parser.add_argument('--spatial_assignment', choices=['hard','soft'], default=None)
+parser.add_argument('--spatial_dim', type=int, default=None)
+parser.add_argument('--spatial_scale', type=float, default=None, help='Concat mode only: 1=plain concat')
+parser.add_argument('--spatial_hidden_dim', type=int, default=None, help='Separate mode: channels allocated to spatial branch')
 parser.add_argument('--bz', default='1', type=int)
 parser.add_argument('--lr', default='0.0005', type=float)
 
@@ -45,6 +54,13 @@ parser.add_argument(
     help='Weight of masked pairwise conditional count loss. '
          'Set to 0 to disable.'
 )
+parser.add_argument(
+    '--count_balance_beta', type=float, default=0.0,
+    help='Type-preserving conditional count balancing: 0=original CE, '
+         '0.5=partial, 1=full. Fixed weights calibrated on CAROM split 1 train_aug, B=1.'
+)
+parser.add_argument('--route_pos_weight', type=float, default=1.0,
+                    help='Positive weight for route BCE only; 1=original group CE route term')
 parser.add_argument('--refinement_input', choices=['sigmoid', 'logits', 'group_softmax', 'group_softmax_implicit'], default='sigmoid')
 parser.add_argument('--save_best_only', action='store_true')
 parser.add_argument('--save_every', type=int, default=1)
@@ -93,8 +109,49 @@ if args.action == 'predict' and args.predict_model_path:
         print('WARNING: Cannot infer architecture from checkpoint filename; '
               'using --num_R and --refinement_input')
 
+# New tagged spatial checkpoints infer the input configuration. Explicit conflicting
+# flags fail before the model or feature arrays are loaded.
+if args.action == 'predict' and args.predict_model_path:
+    checkpoint_name = os.path.basename(args.predict_model_path)
+    if re.search(r'(?:^|_)pgf', checkpoint_name):
+        raise ValueError('Legacy multi-level PG checkpoint: use the archived original code.')
+    tag = re.search(r'(?:^|_)sf(hard|soft)-(spatial|concat|separate)-i(\d+)-d(\d+)-a([0-9.eE+\-]+?)(?:-h(\d+))?(?=_|\.model$|$)', checkpoint_name)
+    if tag:
+        assignment, mode, i3d, spatial, scale, hidden = tag.groups()
+        if (mode == 'separate') != (hidden is not None):
+            raise ValueError('Malformed separate-projection checkpoint tag')
+        inferred = dict(spatial_assignment=assignment, feature_mode=mode,
+                        features_dim=int(i3d), spatial_dim=int(spatial), spatial_scale=float(scale))
+        if hidden is not None:
+            inferred['spatial_hidden_dim'] = int(hidden)
+        for key, value in inferred.items():
+            supplied = getattr(args, key)
+            if supplied is not None and supplied != value:
+                raise ValueError(f'--{key}={supplied} conflicts with checkpoint tag ({value})')
+            setattr(args, key, value)
+    elif '_sf' in checkpoint_name:
+        raise ValueError('Malformed spatial checkpoint tag')
+    elif args.feature_mode not in (None, 'i3d'):
+        print('WARNING: untagged checkpoint; using explicitly supplied spatial configuration.')
+
+args.feature_mode = args.feature_mode or 'i3d'
+args.features_dim = 2048 if args.features_dim is None else args.features_dim
+args.spatial_dim = 256 if args.spatial_dim is None else args.spatial_dim
+args.spatial_assignment = args.spatial_assignment or 'hard'
+args.spatial_scale = 1.0 if args.spatial_scale is None else args.spatial_scale
+args.spatial_hidden_dim = 16 if args.spatial_hidden_dim is None else args.spatial_hidden_dim
+if args.features_dim <= 0 or args.spatial_dim <= 0:
+    parser.error('Feature dimensions must be positive')
+if not math.isfinite(args.spatial_scale) or args.spatial_scale <= 0:
+    parser.error('spatial_scale must be finite and > 0')
+if args.feature_mode != 'concat' and args.spatial_scale != 1.0:
+    parser.error('spatial_scale != 1 is supported only in concat mode')
+if args.feature_mode == 'separate' and not 0 < args.spatial_hidden_dim < args.num_f_maps:
+    parser.error('spatial_hidden_dim must be in 1..num_f_maps-1')
+
 num_epochs = args.num_epochs
-features_dim = args.features_dim
+features_dim = (args.features_dim if args.feature_mode == "i3d" else args.spatial_dim
+                if args.feature_mode == "spatial" else args.features_dim + args.spatial_dim)
 bz = args.bz
 lr = args.lr
 
@@ -121,6 +178,24 @@ vid_list_file_predict = os.path.join(split_dir, args.predict_set+".split"+args.s
 #
 features_path = "./data/"+args.dataset+"/features/"
 gt_path = "./data/"+args.dataset+"/groundTruth/"
+args.spatial_features_path = None
+if args.feature_mode != 'i3d':
+    spatial_root = args.spatial_root or os.path.join('./data', args.dataset, 'spatial_features_carom')
+    args.spatial_features_path = os.path.join(spatial_root, args.spatial_assignment)
+feature_loader = FeatureLoader(features_path, args.features_dim, args.feature_mode,
+                               args.spatial_features_path, args.spatial_dim)
+print(f'Feature mode={args.feature_mode}, input dim={feature_loader.input_dim}, '
+      f'spatial path={args.spatial_features_path}, scale={args.spatial_scale}')
+# Preflight every exact clip name and full-length feature header before training/prediction.
+# No feature data are concatenated or copied in this check.
+for bundle in ([vid_list_file, vid_list_file_val] if args.action == 'train' else [vid_list_file_predict]):
+    with open(bundle, 'r') as f:
+        names = [line.strip() for line in f if line.strip()]
+    if not names:
+        raise ValueError(f'Empty bundle: {bundle}')
+    for name in names:
+        feature_loader.load(name, check_only=True)
+    print(f'Feature alignment preflight PASS: {bundle} ({len(names)} clips)')
 
 mapping_file = "./data/"+args.dataset+"/mapping.txt"
 
@@ -172,6 +247,31 @@ if args.refinement_input in ('group_softmax', 'group_softmax_implicit'):
         raise ValueError('group_softmax currently requires CAROM vehicle-only labels')
     if args.lambda_count != 0.0 or args.bce_pos_weight != 1.0:
         raise ValueError('group_softmax requires lambda_count=0 and bce_pos_weight=1')
+
+# Route weighting is independent of count balancing and only valid in group modes.
+if not 0.0 < args.route_pos_weight < float('inf'):
+    raise ValueError('route_pos_weight must be finite and > 0')
+if args.route_pos_weight != 1.0 and args.refinement_input not in ('group_softmax', 'group_softmax_implicit'):
+    raise ValueError('route_pos_weight != 1 requires group_softmax')
+
+# These coefficients are fixed from the existing training-only analysis.
+# Guard against silently reusing them on a different training configuration.
+if not 0.0 <= args.count_balance_beta <= 1.0:
+    raise ValueError('count_balance_beta must be in [0, 1]')
+if args.count_balance_beta > 0:
+    if args.refinement_input not in ('group_softmax', 'group_softmax_implicit'):
+        raise ValueError('count balancing requires group_softmax')
+    if args.action == 'train' and (
+        args.dataset != 'carom' or args.split != '1'
+        or args.train_set != 'train_aug' or bz != 1 or sample_rate != 1
+    ):
+        raise ValueError(
+            'Fixed count weights require CAROM split 1 train_aug, bz=1, SR=1. '
+            'Recompute the weights before changing this training configuration.'
+        )
+    if args.action == 'train':
+        print('Count balancing weights assume the same GT and effective lengths '
+              'as Count_Distribution_Analysis (GT-only).')
 
 if args.lambda_count > 0 or args.refinement_input in ('group_softmax', 'group_softmax_implicit'):
     if args.dataset != 'carom' or args.label_set != 'vehicle':
@@ -238,16 +338,18 @@ trainer = Trainer(
     args.split,
     device=device,
     lambda_count=args.lambda_count,
+    count_balance_beta=args.count_balance_beta,
+    route_pos_weight=args.route_pos_weight,
     count_pairs=count_pairs,
 )
 if args.action == "train":
-    batch_gen = BatchGenerator(num_classes, actions_dict, gt_path, features_path, sample_rate)
+    batch_gen = BatchGenerator(num_classes, actions_dict, gt_path, features_path, sample_rate, feature_loader=feature_loader)
     batch_gen.read_data(vid_list_file)
     print(f"Train videos: {len(batch_gen.list_of_examples)}")
 
     # david
     # validate
-    batch_gen_val = BatchGenerator(num_classes, actions_dict, gt_path, features_path, sample_rate)
+    batch_gen_val = BatchGenerator(num_classes, actions_dict, gt_path, features_path, sample_rate, feature_loader=feature_loader)
     batch_gen_val.read_data(vid_list_file_val)
     print(f"Val videos: {len(batch_gen_val.list_of_examples)}")
     #
@@ -268,5 +370,6 @@ if args.action == "predict":
         gt_path, mapping_file,
         use_best_model=args.use_best_model,
         stage_diagnostics=args.stage_diagnostics,
-        model_path=args.predict_model_path
+        model_path=args.predict_model_path,
+        feature_loader=feature_loader,
     )
