@@ -17,14 +17,16 @@ VAL_SET="val_aug"           # val / val_aug
 NUM_EPOCHS="${NUM_EPOCHS:-500}"
 NUM_LAYERS_PG=11
 NUM_LAYERS_R=10
-NUM_R=3
-NUM_F_MAPS=64
+BACKBONE="${BACKBONE:-tcn}"   # mlp / tcn
+MLP_LAYERS="${MLP_LAYERS:-2}" # hidden layers including projection
+NUM_R="${NUM_R:-0}"          # MLP must be 0
+NUM_F_MAPS="${NUM_F_MAPS:-64}"
 LR=0.0003
 POS_WEIGHT=1
 BATCH_SIZE=1
 REFINEMENT_INPUT="group_softmax" # sigmoid / logits / group_softmax (36) / group_softmax_implicit (24)
 
-SMOOTHING_WEIGHT=0.15
+SMOOTHING_WEIGHT="${SMOOTHING_WEIGHT:-0.15}"
 SMOOTHING_TAU=4.0
 LAMBDA_COUNT=0.0
 # Type-preserving conditional count balancing (group_softmax only).
@@ -35,33 +37,39 @@ COUNT_BALANCE_BETA=0.0
 ROUTE_POS_WEIGHT=1.0
 # ===== Input feature experiment =====
 FEATURE_SOURCE="${FEATURE_SOURCE:-v2a}"  # v1 / v2a
-# i3d = baseline; spatial = spatial only; concat = direct / scaled; separate = two projections.
-FEATURE_MODE="spatial"
-
-if [[ "$FEATURE_SOURCE" == v2a ]]; then
-  FEATURE_MODE="${FEATURE_MODE:-concat}"
-else
-  FEATURE_MODE="${FEATURE_MODE:-i3d}"
-fi
-# I3D-only never needs an auxiliary source.
+FEATURE_MODE="${FEATURE_MODE:-tracking}" # tracking / i3d / concat / separate (legacy spatial accepted)
+# Keep historical internal mode and existing run/checkpoint naming.
+[[ "$FEATURE_MODE" != tracking ]] || FEATURE_MODE=spatial
+case "$FEATURE_MODE" in i3d|spatial|concat|separate) ;; *) echo "Invalid FEATURE_MODE" >&2; exit 1;; esac
 if [[ "$FEATURE_MODE" == i3d ]]; then FEATURE_SOURCE=v1; fi
-FEATURES_DIM=2048              # I3D dimension, NOT total dimension
+FEATURES_DIM=2048 # I3D dimension, NOT total input dimension
 SPATIAL_ROOT="${SPATIAL_ROOT:-./data/carom/spatial_features_carom}"
-MOTION_ROOT="./data/carom/motion_features_carom/geotrax_g16_b4_dt0.5_s0.5_fps30_soft"
-SPATIAL_ASSIGNMENT="${SPATIAL_ASSIGNMENT:-hard}"  # grid assignment, NOT motion direction
-SPATIAL_SCALE="${SPATIAL_SCALE:-1.0}"
-SPATIAL_HIDDEN_DIM="${SPATIAL_HIDDEN_DIM:-16}"
-case "$FEATURE_SOURCE" in
-  v2a)
-    # Read D from metadata in main.py. Explicit override must agree if provided.
-    SPATIAL_DIM="${SPATIAL_DIM:-}"
-    FEATURE_ARGS=(--feature_source v2a --motion_root "$MOTION_ROOT") ;;
-  v1)
-    SPATIAL_DIM="${SPATIAL_DIM:-256}"
-    FEATURE_ARGS=(--feature_source v1 --spatial_root "$SPATIAL_ROOT") ;;
-  *) echo "ERROR: FEATURE_SOURCE must be v1 or v2a" >&2; exit 1 ;;
+MOTION_ROOT="${MOTION_ROOT:-./data/carom/motion_features_carom/geotrax_g16_b4_dt0.5_s0.5_fps30_soft}"
+# Preferred public naming; old environment variables remain usable.
+TRACKING_ROOT="./data/carom/motion_features_carom/geotrax_g16_b4_dt0.5_s0.5_fps30_soft_state_only"
+TRACKING_ASSIGNMENT="${TRACKING_ASSIGNMENT:-${SPATIAL_ASSIGNMENT:-hard}}"
+TRACKING_SCALE="${TRACKING_SCALE:-${SPATIAL_SCALE:-1.0}}"
+TRACKING_HIDDEN_DIM="${TRACKING_HIDDEN_DIM:-${SPATIAL_HIDDEN_DIM:-16}}"
+TRACKING_DIM="${TRACKING_DIM:-${SPATIAL_DIM:-}}"
+SPATIAL_ASSIGNMENT="$TRACKING_ASSIGNMENT"
+SPATIAL_SCALE="$TRACKING_SCALE"
+SPATIAL_HIDDEN_DIM="$TRACKING_HIDDEN_DIM"
+SPATIAL_DIM="$TRACKING_DIM"
+FEATURE_ARGS=(--feature_source "$FEATURE_SOURCE")
+if [[ "$FEATURE_MODE" != i3d ]]; then
+  case "$FEATURE_SOURCE" in
+    v2a) MOTION_ROOT="${TRACKING_ROOT:-$MOTION_ROOT}"; FEATURE_ARGS+=(--tracking_root "$MOTION_ROOT") ;;
+    v1) SPATIAL_ROOT="${TRACKING_ROOT:-$SPATIAL_ROOT}"; SPATIAL_DIM="${SPATIAL_DIM:-256}"; FEATURE_ARGS+=(--tracking_root "$SPATIAL_ROOT") ;;
+    *) echo "ERROR: FEATURE_SOURCE must be v1 or v2a" >&2; exit 1 ;;
+  esac
+fi
+[[ -z "$SPATIAL_DIM" ]] || FEATURE_ARGS+=(--tracking_dim "$SPATIAL_DIM")
+case "$BACKBONE" in
+  tcn) ;;
+  mlp) [[ "$NUM_R" == 0 ]] || { echo "ERROR: MLP requires NUM_R=0" >&2; exit 1; }
+       [[ "$MLP_LAYERS" =~ ^[1-9][0-9]*$ && "$NUM_F_MAPS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: invalid MLP depth or width" >&2; exit 1; } ;;
+  *) echo "ERROR: BACKBONE must be tcn or mlp" >&2; exit 1 ;;
 esac
-[[ -z "$SPATIAL_DIM" ]] || FEATURE_ARGS+=(--spatial_dim "$SPATIAL_DIM")
 
 # Save train -> no_aug, train_aug -> train_aug so predict.sh can find them.
 if [[ "$TRAIN_SET" == "train_aug" ]]; then
@@ -99,6 +107,15 @@ if [[ "$NUM_R" != "0" ]]; then
     RUN_NAME="${RUN_NAME}_R${NUM_R}"
 fi
 
+# Distinguish non-default V1 sources without changing historical Official V1 paths.
+if [[ "$FEATURE_MODE" != i3d && "$FEATURE_SOURCE" == v1 && "$SPATIAL_ROOT" != "./data/carom/spatial_features_carom" ]]; then
+    variant="$(basename -- "$SPATIAL_ROOT")"
+    [[ "$variant" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "ERROR: invalid tracking root basename" >&2; exit 1; }
+    RUN_NAME="v1_${variant}_${RUN_NAME}"
+fi
+if [[ "$BACKBONE" == mlp ]]; then
+    RUN_NAME="${RUN_NAME}_mlp-l${MLP_LAYERS}-h${NUM_F_MAPS}_s${SMOOTHING_WEIGHT}"
+fi
 MODEL_DIR="$MODEL_DIR/seed_experiment/seed_${SEED}/${RUN_NAME}"
 RESULTS_DIR="${MODEL_DIR/#.\/models\//.\/results\/}"
 
@@ -148,7 +165,8 @@ echo "Model output: $MODEL_DIR"
 echo "Results output: $RESULTS_DIR"
 echo "Count balance beta: $COUNT_BALANCE_BETA"
 echo "Route positive weight: $ROUTE_POS_WEIGHT"
-echo "Feature source: $FEATURE_SOURCE | mode: $FEATURE_MODE | spatial: $SPATIAL_ASSIGNMENT | scale: $SPATIAL_SCALE | hidden: $SPATIAL_HIDDEN_DIM"
+echo "Backbone: $BACKBONE | MLP hidden layers: $MLP_LAYERS | NUM_R: $NUM_R"
+echo "Tracking source: $FEATURE_SOURCE | mode: $FEATURE_MODE | grid: $TRACKING_ASSIGNMENT | scale: $TRACKING_SCALE"
 
 python main.py \
   --action train \
@@ -161,13 +179,15 @@ python main.py \
   --train_set "$TRAIN_SET" \
   --val_set "$VAL_SET" \
   --num_epochs "$NUM_EPOCHS" \
+  --backbone "$BACKBONE" \
+  --mlp_layers "$MLP_LAYERS" \
   --num_layers_PG "$NUM_LAYERS_PG" \
   --feature_mode "$FEATURE_MODE" \
   --features_dim "$FEATURES_DIM" \
   "${FEATURE_ARGS[@]}" \
-  --spatial_assignment "$SPATIAL_ASSIGNMENT" \
-  --spatial_scale "$SPATIAL_SCALE" \
-  --spatial_hidden_dim "$SPATIAL_HIDDEN_DIM" \
+  --tracking_assignment "$SPATIAL_ASSIGNMENT" \
+  --tracking_scale "$SPATIAL_SCALE" \
+  --tracking_hidden_dim "$SPATIAL_HIDDEN_DIM" \
   --num_layers_R "$NUM_LAYERS_R" \
   --num_R "$NUM_R" \
   --num_f_maps "$NUM_F_MAPS" \

@@ -18,7 +18,7 @@ class FeatureLoader:
         if i3d_dim <= 0 or spatial_dim <= 0:
             raise ValueError("Feature dimensions must be positive")
         if mode != "i3d" and not spatial_path:
-            raise ValueError("Spatial feature directory required")
+            raise ValueError("Tracking feature directory required")
         self.features_path = features_path
         self.i3d_dim = i3d_dim
         self.mode = mode
@@ -45,7 +45,7 @@ class FeatureLoader:
             spatial = self._open(os.path.join(self.spatial_path, name), self.spatial_dim)
             if i3d.shape[1] != spatial.shape[1]:
                 raise ValueError(f"{vid}: FRAME ALIGNMENT ERROR: I3D T={i3d.shape[1]} != "
-                                 f"Spatial T={spatial.shape[1]}; no cropping permitted")
+                                 f"Tracking T={spatial.shape[1]}; no cropping permitted")
         if check_only:
             return i3d.shape[1]
         if self.mode == "i3d":

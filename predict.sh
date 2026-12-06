@@ -14,8 +14,9 @@ set -euo pipefail
 PREDICT_MODEL="${PREDICT_MODEL:-v2a_all}"
 SEED="${SEED:-1538574472}"
 MOTION_ROOT="${MOTION_ROOT:-}"
+TRACKING_ROOT="${TRACKING_ROOT:-}" # selected source root; explicit checkpoint recommended
 DEFAULT_MOTION_ROOT="./data/carom/motion_features_carom/g16_b4_dt0.5_s0.5_fps30_soft"
-MOTION_VARIANT="$(basename -- "${MOTION_ROOT:-$DEFAULT_MOTION_ROOT}")"
+MOTION_VARIANT="$(basename -- "${TRACKING_ROOT:-${MOTION_ROOT:-$DEFAULT_MOTION_ROOT}}")"
 V2A_SCALE="${V2A_SCALE:-1.0}"
 SEEDS=(42 2026)
 SEED_TRAIN_GROUP="train_aug"
@@ -45,13 +46,13 @@ NUM_LAYERS_R=10
 NUM_F_MAPS=64
 # Blank means infer from new checkpoint tag (old standard checkpoints default to I3D).
 FEATURES_DIM=""
-FEATURE_MODE=""
+FEATURE_MODE="${FEATURE_MODE:-}"
 SPATIAL_ROOT="${SPATIAL_ROOT:-}"
 FEATURE_SOURCE="${FEATURE_SOURCE:-}"
-SPATIAL_ASSIGNMENT=""
-SPATIAL_DIM=""
-SPATIAL_SCALE=""
-SPATIAL_HIDDEN_DIM=""
+SPATIAL_ASSIGNMENT="${TRACKING_ASSIGNMENT:-${SPATIAL_ASSIGNMENT:-}}"
+SPATIAL_DIM="${TRACKING_DIM:-${SPATIAL_DIM:-}}"
+SPATIAL_SCALE="${TRACKING_SCALE:-${SPATIAL_SCALE:-}}"
+SPATIAL_HIDDEN_DIM="${TRACKING_HIDDEN_DIM:-${SPATIAL_HIDDEN_DIM:-}}"
 
 # Standard checkpoint tags (including group_softmax36 and group_softmax_implicit) are auto-detected.
 # If the filename has no standard tag, these are used instead.
@@ -178,6 +179,7 @@ done
 export CUDA_VISIBLE_DEVICES="$GPU_ID"
 
 FEATURE_ARGS=()
+[[ -z "$TRACKING_ROOT" ]] || FEATURE_ARGS+=(--tracking_root "$TRACKING_ROOT")
 [[ -z "$SPATIAL_ROOT" ]] || FEATURE_ARGS+=(--spatial_root "$SPATIAL_ROOT")
 [[ -z "$MOTION_ROOT" ]] || FEATURE_ARGS+=(--motion_root "$MOTION_ROOT")
 [[ -z "$FEATURE_SOURCE" ]] || FEATURE_ARGS+=(--feature_source "$FEATURE_SOURCE")
@@ -216,6 +218,12 @@ for i in "${!CHECKPOINTS[@]}"; do
   echo "Output:     $out_dir"
   echo "============================="
 
+  # MLP tags supply their own hidden width and depth. Legacy TCN uses the
+  # same manual architecture settings as before.
+  ARCH_ARGS=()
+  if [[ "$(basename -- "$checkpoint")" != *_mlp-l* ]]; then
+    ARCH_ARGS+=(--num_f_maps "$NUM_F_MAPS")
+  fi
   python main.py \
     --action predict \
     --label_set "$LABEL_SET" \
@@ -229,7 +237,7 @@ for i in "${!CHECKPOINTS[@]}"; do
     "${FEATURE_ARGS[@]}" \
     --num_layers_PG "$NUM_LAYERS_PG" \
     --num_layers_R "$NUM_LAYERS_R" \
-    --num_f_maps "$NUM_F_MAPS" \
+    "${ARCH_ARGS[@]}" \
     --num_R "$DEFAULT_NUM_R" \
     --refinement_input "$DEFAULT_REFINEMENT_INPUT" \
     "${DIAGNOSTICS_ARGS[@]}"

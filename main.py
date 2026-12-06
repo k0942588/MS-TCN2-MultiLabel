@@ -28,18 +28,21 @@ parser.add_argument('--split', default='1')
 
 # features_dim is the original I3D channel count, not the concatenated count.
 parser.add_argument('--features_dim', default=None, type=int)
-parser.add_argument('--feature_mode', choices=['i3d','spatial','concat','separate'], default=None)
+parser.add_argument('--feature_mode', type=lambda x: 'spatial' if x == 'tracking' else x, choices=['i3d','spatial','concat','separate'], default=None, help='tracking (legacy spatial), i3d, concat, separate')
 parser.add_argument('--feature_source', choices=['v1','v2a'], default=None, help='Auxiliary representation; inferred for tagged checkpoints')
 parser.add_argument('--motion_root', default=None, help='V2-A extraction output directory containing metadata.json and hard/')
-parser.add_argument('--spatial_root', default=None, help='Root containing hard/ and soft/ subdirectories')
-parser.add_argument('--spatial_assignment', choices=['hard','soft'], default=None)
-parser.add_argument('--spatial_dim', type=int, default=None)
-parser.add_argument('--spatial_scale', type=float, default=None, help='Concat mode only: 1=plain concat')
-parser.add_argument('--spatial_hidden_dim', type=int, default=None, help='Separate mode: channels allocated to spatial branch')
+parser.add_argument('--tracking_root', default=None, help='Selected tracking source root (V1 or V2-A)')
+parser.add_argument('--spatial_root', default=None, help='Legacy V1 root')
+parser.add_argument('--tracking_assignment', '--spatial_assignment', dest='spatial_assignment', choices=['hard','soft'], default=None)
+parser.add_argument('--tracking_dim', '--spatial_dim', dest='spatial_dim', type=int, default=None)
+parser.add_argument('--tracking_scale', '--spatial_scale', dest='spatial_scale', type=float, default=None, help='Concat mode only: 1=plain concat')
+parser.add_argument('--tracking_hidden_dim', '--spatial_hidden_dim', dest='spatial_hidden_dim', type=int, default=None, help='Separate mode: channels allocated to spatial branch')
 parser.add_argument('--bz', default='1', type=int)
 parser.add_argument('--lr', default='0.0005', type=float)
 
-parser.add_argument('--num_f_maps', default='64', type=int)
+parser.add_argument('--num_f_maps', default=None, type=int)
+parser.add_argument('--backbone', choices=['tcn','mlp'], default=None)
+parser.add_argument('--mlp_layers', type=int, default=None, help='Number of hidden layers including input projection')
 
 # Need input
 parser.add_argument('--num_epochs', type=int)
@@ -113,6 +116,28 @@ if args.action == 'predict' and args.predict_model_path:
         print('WARNING: Cannot infer architecture from checkpoint filename; '
               'using --num_R and --refinement_input')
 
+# MLP architecture is encoded in its checkpoint filename; legacy tags remain TCN.
+if args.action == 'predict' and args.predict_model_path:
+    name = os.path.basename(args.predict_model_path)
+    tag = re.search(r'_mlp-l([1-9]\d*)-h([1-9]\d*)(?=_|\.model$|$)', name)
+    if '_mlp-' in name and not tag:
+        parser.error('Malformed MLP checkpoint tag')
+    if tag:
+        inferred = dict(backbone='mlp', mlp_layers=int(tag[1]), num_f_maps=int(tag[2]))
+        for key, value in inferred.items():
+            if getattr(args, key) not in (None, value):
+                parser.error(f'{key} conflicts with MLP checkpoint tag')
+            setattr(args, key, value)
+    elif args.backbone == 'mlp' and re.search(r'(?:^|_)R\d+_', name):
+        parser.error('Legacy tagged TCN checkpoint cannot be loaded as MLP')
+args.backbone = args.backbone or 'tcn'
+args.mlp_layers = 2 if args.mlp_layers is None else args.mlp_layers
+args.num_f_maps = 64 if args.num_f_maps is None else args.num_f_maps
+if args.mlp_layers < 1 or args.num_f_maps < 1:
+    parser.error('MLP layers and hidden width must be positive')
+if args.backbone == 'mlp' and args.num_R != 0:
+    parser.error('Frame-wise MLP requires --num_R 0')
+
 # New tagged spatial checkpoints infer the input configuration. Explicit conflicting
 # flags fail before the model or feature arrays are loaded.
 if args.action == 'predict' and args.predict_model_path:
@@ -153,6 +178,14 @@ if args.action == 'predict' and args.predict_model_path:
     args.feature_source = inferred_source
     expected_motion_id = motion_tag.group(1) if motion_tag else None
 args.feature_source = args.feature_source or 'v1'
+if args.tracking_root is not None:
+    if args.feature_mode == 'i3d':
+        parser.error('--tracking_root is not used in I3D-only mode')
+    key = 'motion_root' if args.feature_source == 'v2a' else 'spatial_root'
+    old = getattr(args, key)
+    if old is not None and os.path.abspath(old) != os.path.abspath(args.tracking_root):
+        parser.error(f'--tracking_root conflicts with --{key}')
+    setattr(args, key, args.tracking_root)
 args.motion_id = None
 args.motion_metadata = None
 if args.feature_source == 'v2a':
@@ -247,7 +280,7 @@ if args.feature_mode != 'i3d':
 feature_loader = FeatureLoader(features_path, args.features_dim, args.feature_mode,
                                args.spatial_features_path, args.spatial_dim)
 print(f'Feature source={args.feature_source}, mode={args.feature_mode}, input dim={feature_loader.input_dim}, '
-      f'spatial path={args.spatial_features_path}, scale={args.spatial_scale}')
+      f'tracking path={args.spatial_features_path}, scale={args.spatial_scale}, backbone={args.backbone}')
 # Preflight every exact clip name and full-length feature header before training/prediction.
 # No feature data are concatenated or copied in this check.
 for bundle in ([vid_list_file, vid_list_file_val] if args.action == 'train' else [vid_list_file_predict]):

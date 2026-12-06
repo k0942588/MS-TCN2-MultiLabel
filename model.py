@@ -68,6 +68,8 @@ class MS_TCN2(nn.Module):
         spatial_dim=256,
         spatial_scale=1.0,
         spatial_hidden_dim=16,
+        backbone="tcn",
+        mlp_layers=2,
     ):
         super(MS_TCN2, self).__init__()
         if refinement_input not in {"sigmoid", "logits", "group_softmax", "group_softmax_implicit"}:
@@ -90,12 +92,18 @@ class MS_TCN2(nn.Module):
             self.register_buffer("group_order", order, persistent=False)
             self.register_buffer("group_inverse", torch.argsort(order), persistent=False)
 
+        if backbone not in ("tcn", "mlp"):
+            raise ValueError("Invalid backbone")
+        if backbone == "mlp" and (num_R != 0 or mlp_layers < 1):
+            raise ValueError("Frame-wise MLP requires num_R=0 and mlp_layers >= 1")
+
         # Preserve exactly the original module construction and RNG order for
         # sigmoid/logits. Only explicit group_softmax changes the channel count.
         self.PG = Prediction_Generation(
             num_layers_PG, num_f_maps, dim, self.internal_channels,
             feature_mode=feature_mode, i3d_dim=i3d_dim, spatial_dim=spatial_dim,
-            spatial_scale=spatial_scale, spatial_hidden_dim=spatial_hidden_dim
+            spatial_scale=spatial_scale, spatial_hidden_dim=spatial_hidden_dim,
+            backbone=backbone, mlp_layers=mlp_layers
         )
         self.Rs = nn.ModuleList([
             copy.deepcopy(Refinement(
@@ -175,7 +183,7 @@ class Prediction_Generation(nn.Module):
 
     def __init__(self, num_layers: int, num_f_maps: int, dim: int, num_classes: int,
                  feature_mode="i3d", i3d_dim=None, spatial_dim=256,
-                 spatial_scale=1.0, spatial_hidden_dim=16):
+                 spatial_scale=1.0, spatial_hidden_dim=16, backbone="tcn", mlp_layers=2):
         super(Prediction_Generation, self).__init__()
         self.num_layers = num_layers
         self.feature_mode = feature_mode
@@ -200,6 +208,17 @@ class Prediction_Generation(nn.Module):
         else:
             # Preserve baseline module name, parameter layout and initialization.
             self.conv_1x1_in = nn.Conv1d(dim, num_f_maps, 1)
+
+        self.backbone = backbone
+        if backbone == "mlp":
+            # Projection is the first hidden layer; remaining hidden layers
+            # are pointwise affine + ReLU + dropout. No temporal mixing.
+            self.mlp_hidden = nn.ModuleList(
+                nn.Conv1d(num_f_maps, num_f_maps, 1) for _ in range(mlp_layers - 1)
+            )
+            self.dropout = nn.Dropout()
+            self.conv_out = nn.Conv1d(num_f_maps, num_classes, 1)
+            return
 
         self.conv_dilated_1 = nn.ModuleList(
             [
@@ -244,6 +263,12 @@ class Prediction_Generation(nn.Module):
                 visual, spatial = x.split((self.i3d_dim, self.spatial_dim), dim=1)
                 x = torch.cat((visual, spatial * self.spatial_scale), dim=1)
             f = self.conv_1x1_in(x)
+
+        if self.backbone == "mlp":
+            f = self.dropout(F.relu(f))
+            for layer in self.mlp_hidden:
+                f = self.dropout(F.relu(layer(f)))
+            return self.conv_out(f)
 
         for i in range(self.num_layers):
             f_in = f
@@ -506,6 +531,8 @@ class Trainer:
         self.spatial_scale = float(kwargs.get("spatial_scale", getattr(init_args[0], "spatial_scale", 1.0)))
         self.spatial_hidden_dim = int(kwargs.get("spatial_hidden_dim", getattr(init_args[0], "spatial_hidden_dim", 16)))
         self.spatial_assignment = kwargs.get("spatial_assignment", getattr(init_args[0], "spatial_assignment", "hard"))
+        self.backbone = getattr(init_args[0], "backbone", "tcn")
+        self.mlp_layers = int(getattr(init_args[0], "mlp_layers", 2))
         self.model = MS_TCN2(
             num_layers_PG,
             num_layers_R,
@@ -517,6 +544,7 @@ class Trainer:
             group_pairs=kwargs.get("count_pairs") if self.group_softmax else None,
             feature_mode=self.feature_mode, i3d_dim=self.i3d_dim, spatial_dim=self.spatial_dim,
             spatial_scale=self.spatial_scale, spatial_hidden_dim=self.spatial_hidden_dim,
+            backbone=self.backbone, mlp_layers=self.mlp_layers,
         )
         self.num_classes = num_classes
         self.mse = nn.MSELoss(reduction="none")
@@ -600,6 +628,9 @@ class Trainer:
         if self.motion_id is not None:
             self.checkpoint_tag += f"_v2a-{self.motion_id}"
 
+        if self.backbone == "mlp":
+            self.checkpoint_tag += f"_mlp-l{self.mlp_layers}-h{num_f_maps}"
+
         # Checkpoint policy.
         # save_best_only=True: only save best.model based on validation mAP.
         # save_every=N: when save_best_only=False, save epoch checkpoints every N epochs.
@@ -641,8 +672,15 @@ class Trainer:
         logger.info(f"features_dim = {dim}")
         logger.info(f"num_f_maps = {num_f_maps}")
 
-        logger.info(f"num_layers_PG = {num_layers_PG}")
+        logger.info(f"backbone = {self.backbone}")
+        logger.info(f"trainable_parameters = {sum(p.numel() for p in self.model.parameters() if p.requires_grad)}")
+        if self.backbone == "mlp":
+            logger.info(f"mlp_layers = {self.mlp_layers}")
+            logger.info("MLP receptive field = 1 feature frame (extractor context unchanged)")
+        else:
+            logger.info(f"num_layers_PG = {num_layers_PG}")
         logger.info(f"feature_mode = {self.feature_mode}")
+        logger.info(f"input_mode = {'tracking' if self.feature_mode == 'spatial' else self.feature_mode}")
         logger.info(f"feature_source = {getattr(init_args[0], 'feature_source', 'v1')}")
         if self.motion_id is not None:
             logger.info(f"motion_id = {self.motion_id}")
@@ -651,6 +689,7 @@ class Trainer:
         if self.feature_mode != "i3d":
             logger.info(f"spatial_assignment = {self.spatial_assignment}")
             logger.info(f"spatial_dim = {self.spatial_dim}")
+            logger.info(f"tracking_dim = {self.spatial_dim}")
             logger.info(f"spatial_scale = {self.spatial_scale}")
             logger.info(f"spatial_features_path = {getattr(init_args[0], 'spatial_features_path', None)}")
         if self.feature_mode == "separate":
